@@ -239,14 +239,15 @@ export async function unlock(record, password, now = Date.now()) {
     const passwordKey = await derive("password", password, record.passwordSalt, kdfOf(record));
     const vaultKey = await unwrapKey(passwordKey, record.passwordWrap);
     passwordKey.fill(0);
-    if (!vaultKey) return failPassword(record, now);
-    return {
-      vaultKey,
-      slotId: null,
-      record: { ...record, passwordFailures: 0, passwordLockedUntil: 0 },
-    };
+    if (vaultKey) {
+      return {
+        vaultKey,
+        slotId: null,
+        record: { ...record, passwordFailures: 0, passwordLockedUntil: 0 },
+      };
+    }
   }
-  for (const slot of slots) {
+  for (const slot of slots || []) {
     const passwordKey = await derive("password", password, slot.salt, kdfOf(record));
     const opened = await unwrapKey(passwordKey, slot.wrap);
     passwordKey.fill(0);
@@ -258,7 +259,91 @@ export async function unlock(record, password, now = Date.now()) {
       };
     }
   }
+  for (const slot of record.limitedSlots || []) {
+    const passwordKey = await derive("limited", password, slot.salt, kdfOf(record));
+    const opened = await unwrapKey(passwordKey, slot.wrap);
+    passwordKey.fill(0);
+    if (opened && opened.length === 32) {
+      return {
+        limitedKey: opened,
+        limited: true,
+        slotId: slot.slotId,
+        record: { ...record, passwordFailures: 0, passwordLockedUntil: 0 },
+      };
+    }
+  }
   return failPassword(record, now);
+}
+
+export async function setLimitedCode(record, fullPassword, limitedPassword, now = Date.now()) {
+  assertPassword(limitedPassword);
+  const full = await unlock(record, fullPassword, now);
+  if (full.limited) {
+    full.limitedKey.fill(0);
+    throw new VaultError("The full password is required.", { code: "auth" });
+  }
+  try {
+    try {
+      const collision = await unlock(full.record, limitedPassword, now);
+      collision.vaultKey?.fill(0);
+      collision.limitedKey?.fill(0);
+      throw new VaultError("Use a different limited code.", { code: "weak" });
+    } catch (err) {
+      if (err.code !== "auth") throw err;
+    }
+    const existing = (record.limitedSlots || []).find((slot) => slot.slotId === full.slotId);
+    const limitedKey = existing ? await unwrapKey(full.vaultKey, existing.fullWrap) : randomBytes(32);
+    if (!limitedKey || limitedKey.length !== 32) {
+      throw new VaultError("Saved data could not be opened.", { code: "decrypt" });
+    }
+    try {
+      const salt = bytesToB64(randomBytes(16));
+      const passwordKey = await derive("limited", limitedPassword, salt, kdfOf(record));
+      let wrap;
+      try {
+        wrap = await wrapKey(passwordKey, limitedKey);
+      } finally {
+        passwordKey.fill(0);
+      }
+      const slot = {
+        slotId: full.slotId,
+        salt,
+        wrap,
+        fullWrap: await wrapKey(full.vaultKey, limitedKey),
+      };
+      return {
+        ...full.record,
+        limitedSlots: [...(record.limitedSlots || []).filter((item) => item.slotId !== full.slotId), slot],
+      };
+    } finally {
+      limitedKey.fill(0);
+    }
+  } finally {
+    full.vaultKey.fill(0);
+  }
+}
+
+export async function limitedKeyForFullSession(record, slotId, vaultKey) {
+  const slot = (record.limitedSlots || []).find((item) => item.slotId === slotId);
+  if (!slot) return null;
+  const key = await unwrapKey(vaultKey, slot.fullWrap);
+  if (!key || key.length !== 32) throw new VaultError("Saved data could not be opened.", { code: "decrypt" });
+  return key;
+}
+
+export async function createFilmKey(vaultKey) {
+  const key = randomBytes(32);
+  return { key, fullWrap: await wrapKey(vaultKey, key) };
+}
+
+export async function shareFilmKey(filmKey, limitedKey) {
+  return wrapKey(limitedKey, filmKey);
+}
+
+export async function openFilmKey(key, wrapped) {
+  const filmKey = await unwrapKey(key, wrapped);
+  if (!filmKey || filmKey.length !== 32) throw new VaultError("Saved data could not be opened.", { code: "decrypt" });
+  return filmKey;
 }
 
 function failPassword(record, now) {
@@ -300,6 +385,19 @@ export async function recover(record, phraseText, newPassword, now = Date.now())
       retryAt: next.recoveryLockedUntil,
       waitSeconds: wait,
     });
+  }
+  const recoverySlotId = record.version === 2 && opened.length >= 33 && Array.isArray(record.slots)
+    ? record.slots[opened[32]]?.id
+    : null;
+  try {
+    const collision = await unlock({ ...record, passwordLockedUntil: 0 }, newPassword, now);
+    collision.vaultKey?.fill(0);
+    collision.limitedKey?.fill(0);
+    if (collision.limited || collision.slotId !== recoverySlotId) {
+      throw new VaultError("Use a different password.", { code: "weak" });
+    }
+  } catch (err) {
+    if (err.code !== "auth") throw err;
   }
   const passwordSalt = bytesToB64(randomBytes(16));
   const passwordKey = await derive("password", newPassword, passwordSalt, kdfOf(record));
