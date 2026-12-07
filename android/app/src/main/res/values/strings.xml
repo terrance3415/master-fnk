@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Master FNK</string>
+    <string name="nenc_label">Open a locked file</string>
+    <string name="nenc_short">Locked file</string>
 </resources>
