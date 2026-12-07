@@ -1187,6 +1187,107 @@ async function rememberGalleryFile(file, key) {
   }
 }
 
+async function copyGalleryAnchor(clip, owner, destination) {
+  const sourceKey = owner.filmKey ? await openFilmKey(state.vaultKey, owner.filmKey) : state.vaultKey;
+  const fileId = crypto.randomUUID();
+  let attemptedChunks = 0;
+  let destinationKey;
+  try {
+    const meta = await kvGet(`file:${clip.fileId}:meta`);
+    const saved = meta ? null : await kvGet(`file:${clip.fileId}`);
+    if (!meta && !saved) throw new Error("A clip is missing from this phone.");
+    const free = await freeStorageBytes();
+    const message = spaceMessage(free, meta?.bytes || clip.size || 0);
+    if (message) throw new Error(message);
+    destinationKey = await filmKeyFor(destination);
+    if (meta) {
+      if (!Number.isSafeInteger(meta.bytes) || meta.bytes < 0 ||
+          !Number.isSafeInteger(meta.chunks) || meta.chunks < 1) {
+        throw new Error("A saved video has invalid metadata.");
+      }
+      let bytes = 0;
+      // Re-encrypt each chunk directly; hydrating an anchor can leave plaintext in OPFS.
+      await decryptToSink(sourceKey, meta, (index) => kvGet(`file:${clip.fileId}:${index}`), async (plain) => {
+        try {
+          bytes += plain.length;
+          const part = await encryptBytes(destinationKey, plain);
+          attemptedChunks++;
+          await kvSet(`file:${fileId}:${attemptedChunks - 1}`, part);
+        } finally {
+          plain.fill(0);
+        }
+      });
+      if (bytes !== meta.bytes) throw new Error("A saved video has invalid size.");
+      await kvSet(`file:${fileId}:meta`, meta);
+    } else {
+      const plain = await decryptBytes(sourceKey, saved);
+      try {
+        await kvSet(`file:${fileId}`, await encryptBytes(destinationKey, plain));
+      } finally {
+        plain.fill(0);
+      }
+    }
+    return fileId;
+  } catch (error) {
+    for (let index = 0; index < attemptedChunks; index++) {
+      try { await kvDel(`file:${fileId}:${index}`); } catch { /* best effort */ }
+    }
+    try { await kvDel(`file:${fileId}:meta`); } catch { /* best effort */ }
+    try { await kvDel(`file:${fileId}`); } catch { /* best effort */ }
+    throw error;
+  } finally {
+    if (sourceKey !== state.vaultKey) sourceKey?.fill(0);
+    destinationKey?.fill(0);
+  }
+}
+
+async function persistSimilarFilms(films, newFileIds) {
+  const generation = sessionGeneration;
+  const previousLibrary = state.library.slice();
+  for (const film of films) upsert(film);
+  try {
+    await persist();
+    return true;
+  } catch (error) {
+    let reloadFailed = false;
+    try {
+      // A reported failure may follow a successful commit; serialize readback and cleanup.
+      await serializeVaultWrite(async () => {
+        const saved = await kvGet(libraryKey());
+        if (!saved || !state.vaultKey) throw new Error("Could not reload the library.");
+        const parsed = JSON.parse(new TextDecoder().decode(await decryptBytes(state.vaultKey, saved)));
+        if (!Array.isArray(parsed.projects)) throw new Error("Could not reload the library.");
+        const referenced = new Set();
+        for (const project of parsed.projects) {
+          if (!project || !Array.isArray(project.clips)) throw new Error("Could not reload the library.");
+          for (const ref of [...project.clips, project.music, project.output]) {
+            if (ref?.fileId) referenced.add(ref.fileId);
+          }
+        }
+        if (generation !== sessionGeneration) throw new Error("Vault session ended.");
+        state.library = parsed.projects;
+        state.people = parsed.people || [];
+        for (const fileId of newFileIds) {
+          if (generation !== sessionGeneration) throw new Error("Vault session ended.");
+          if (referenced.has(fileId)) continue;
+          state.blobs.delete(fileId);
+          try { await deleteStored(fileId); } catch { /* best effort */ }
+        }
+      });
+    } catch {
+      reloadFailed = true;
+      if (generation === sessionGeneration) state.library = previousLibrary;
+    }
+    if (generation === sessionGeneration) {
+      state.error = friendly(error) + (reloadFailed ? " Could not verify the saved library. Lock and unlock to reload it." : "");
+      state.notice = "";
+      state.screen = "library";
+      paint();
+    }
+    return false;
+  }
+}
+
 /**
  * Copy gallery videos into the vault as encrypted clips (with cached tags when known).
  * Checks free space for the whole batch first; stops cleanly on the first failure.
@@ -2090,8 +2191,7 @@ const actions = {
         const project = destination(0);
         project.name = batch.name;
         project.clips = batch.items;
-        upsert(project);
-        await persist();
+        if (!await persistSimilarFilms([project], clips.map((clip) => clip.fileId))) return;
       }
       state.error = error || "Pick at least one match to make a Similar clips film.";
       state.screen = "library";
@@ -2112,23 +2212,8 @@ const actions = {
           if (imported.has(clip.fileId)) continue;
           const owner = state.library.find((project) => project.clips.some((item) => item.fileId === clip.fileId));
           if (!owner) throw new Error("A clip is missing from this phone.");
-          const originalId = clip.fileId;
-          const wasLoaded = state.blobs.has(originalId);
-          try {
-            await hydrate({ filmKey: owner.filmKey, clips: [clip], music: null, output: null });
-            const blob = state.blobs.get(originalId);
-            if (!blob) throw new Error("A clip is missing from this phone.");
-            const key = await filmKeyFor(film);
-            try {
-              clip.fileId = await rememberGalleryFile(blob, key);
-              newFileIds.push(clip.fileId);
-              state.blobs.delete(clip.fileId);
-            } finally {
-              key.fill(0);
-            }
-          } finally {
-            if (!wasLoaded) state.blobs.delete(originalId);
-          }
+          clip.fileId = await copyGalleryAnchor(clip, owner, film);
+          newFileIds.push(clip.fileId);
         }
       }
     } catch (err) {
@@ -2141,8 +2226,7 @@ const actions = {
       paint();
       return;
     }
-    for (const film of films) upsert(film);
-    await persist();
+    if (!await persistSimilarFilms(films, newFileIds)) return;
     state.draft = state.library.find((project) => project.id === films[0].id);
     state.screen = "working";
     state.working = "Opening Similar clips…";
