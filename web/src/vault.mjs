@@ -34,6 +34,22 @@ export class VaultError extends Error {
   }
 }
 
+export class MigrationStorageError extends Error {
+  constructor(cause) {
+    super(`Migration storage write failed: ${cause?.message || cause}`, { cause });
+    this.name = "MigrationStorageError";
+  }
+}
+
+export async function migrationStorageWrite(write) {
+  try {
+    return await write();
+  } catch (error) {
+    if (error instanceof MigrationStorageError) throw error;
+    throw new MigrationStorageError(error);
+  }
+}
+
 function bytesToB64(bytes) {
   let text = "";
   for (const value of bytes) text += String.fromCharCode(value);
@@ -522,7 +538,8 @@ async function unusedFileId(get) {
 
 async function saveMigrationJournal(journalKey, vaultKey, journal, get, set) {
   const bytes = new TextEncoder().encode(JSON.stringify(journal));
-  await set(journalKey, await encryptBytes(vaultKey, bytes));
+  const encrypted = await encryptBytes(vaultKey, bytes);
+  await migrationStorageWrite(() => set(journalKey, encrypted));
   const saved = await get(journalKey);
   if (!saved) throw new Error("Migration journal could not be saved.");
   const verified = await decryptBytes(vaultKey, saved);
@@ -532,7 +549,7 @@ async function saveMigrationJournal(journalKey, vaultKey, journal, get, set) {
 }
 
 async function deleteMigrationKey(key, get, del) {
-  await del(key);
+  await migrationStorageWrite(() => del(key));
   if (await get(key) != null) throw new Error("Migration cleanup could not be verified.");
 }
 
@@ -547,7 +564,8 @@ async function copyMigrationFile(file, vaultKey, filmKey, get, set) {
     if (!saved) throw new VaultError("A saved piece of this video is missing.", { code: "decrypt" });
     const plain = await decryptBytes(vaultKey, saved);
     total += plain.length;
-    await set(dest + suffix, await encryptBytes(filmKey, plain));
+    const encrypted = await encryptBytes(filmKey, plain);
+    await migrationStorageWrite(() => set(dest + suffix, encrypted));
     const written = await get(dest + suffix);
     if (!written) throw new VaultError("Saved data could not be verified.", { code: "decrypt" });
     const verified = await decryptBytes(filmKey, written);
@@ -557,7 +575,7 @@ async function copyMigrationFile(file, vaultKey, filmKey, get, set) {
   }
   if (file.meta) {
     if (total !== file.meta.bytes) throw new VaultError("Saved data has an invalid size.", { code: "decrypt" });
-    await set(`${dest}:meta`, file.meta);
+    await migrationStorageWrite(() => set(`${dest}:meta`, file.meta));
     const writtenMeta = await get(`${dest}:meta`);
     if (JSON.stringify(writtenMeta) !== JSON.stringify(file.meta)) {
       throw new VaultError("Saved data could not be verified.", { code: "decrypt" });
@@ -569,6 +587,7 @@ async function copyMigrationFile(file, vaultKey, filmKey, get, set) {
  * Migrate one film at a time. journalKey is a distinct storage key for this
  * vault slot; saveLibrary must atomically persist the supplied whole library.
  * On failure callers must reload that durable library before retrying.
+ * saveLibrary must wrap only its storage write in migrationStorageWrite.
  * No concurrent library or blob changes may occur while migration is active.
  */
 export async function migrateLibrary({ projects, vaultKey, journalKey, get, set, del, saveLibrary }) {
@@ -616,7 +635,11 @@ export async function migrateLibrary({ projects, vaultKey, journalKey, get, set,
       throw new Error("Invalid migration journal.");
     }
     const index = current.findIndex((item) => item.id === journal.projectId);
-    if (index < 0) throw new Error("Migration film is missing.");
+    if (index < 0) {
+      await deleteMigrationKey(journalKey, get, del);
+      journal = null;
+      continue;
+    }
     const project = current[index];
     const replacements = new Map(journal.files.map((file) => [file.oldId, file.newId]));
     const expected = journal.references.map((id) => replacements.get(id) || id);
@@ -625,7 +648,11 @@ export async function migrateLibrary({ projects, vaultKey, journalKey, get, set,
       && sameReferences(references, expected);
     if (!switched) {
       if (project.filmKey || !sameReferences(references, journal.references)) {
-        throw new Error("Migration film changed while migration was in progress.");
+        // Another session changed this film. Its files may still be referenced;
+        // abandon this copy without deleting either the old or the new files.
+        await deleteMigrationKey(journalKey, get, del);
+        journal = null;
+        continue;
       }
       const key = await openFilmKey(vaultKey, journal.filmKey);
       try {

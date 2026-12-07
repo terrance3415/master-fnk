@@ -42,6 +42,8 @@ import {
   setLimitedCode,
   limitedKeyForFullSession,
   migrateLibrary,
+  MigrationStorageError,
+  migrationStorageWrite,
 } from "./vault.mjs";
 
 const STUDIO = {
@@ -124,6 +126,8 @@ const state = {
   timer: 0,
   abort: null,
   notice: "",
+  migrationPaused: false,
+  recoveryPasswordUnsaved: false,
   gallery: null,
   galleryFrom: "library",
   galleryCache: null,
@@ -343,9 +347,10 @@ const screens = {
       <p class="note">A copy is removed from its film. Its locked file is deleted only when no other film uses it.</p>` : ""}`;
   },
   library() {
+    const readOnly = state.limited || state.migrationPaused;
     const films = state.library.filter((project) => {
       const tags = (project.clips || []).flatMap((clip) => clip.tags || []);
-      if (state.limited || !state.tagQuery) return true;
+      if (readOnly || !state.tagQuery) return true;
       return matchesTags({ tags }, state.tagQuery) || (project.name || "").toLowerCase().includes(state.tagQuery.toLowerCase());
     });
     const cards = films.length
@@ -354,20 +359,22 @@ const screens = {
           <span class="note">${esc(project.status === "ready" ? `${project.output?.width || ""}×${project.output?.height || ""} ready` : "Draft")}</span>
           <div class="row">
             <button type="button" class="btn" data-action="open-project" data-id="${esc(project.id)}">${project.status === "ready" ? "Play" : "Continue"}</button>
-            ${!state.limited ? `<button type="button" class="btn ghost" data-action="delete-project" data-id="${esc(project.id)}">Delete</button>
+            ${!readOnly ? `<button type="button" class="btn ghost" data-action="delete-project" data-id="${esc(project.id)}">Delete</button>
             <button type="button" class="btn ghost" role="switch" aria-checked="${project.limitedShared ? "true" : "false"}" data-action="toggle-limited" data-id="${esc(project.id)}">Show with limited code</button>` : ""}
           </div>
         </article>`).join("")
       : `<p class="lede">No films yet.</p>`;
-    return `<header class="topbar"><h2>Your films · ${state.limited ? "Limited access" : "Vault open"}</h2>${!state.limited ? `<button type="button" class="btn" data-action="import-media">Import</button>` : ""}<button type="button" class="icon" data-action="lock">Lock</button></header>
+    return `<header class="topbar"><h2>Your films · ${state.limited ? "Limited access" : "Vault open"}</h2>${!readOnly ? `<button type="button" class="btn" data-action="import-media">Import</button>` : ""}<button type="button" class="icon" data-action="lock">Lock</button></header>
       <section class="home-art home-${state.homeTheme}" aria-label="Master FNK home artwork"></section>
       <div class="home-themes" role="group" aria-label="Home artwork">
         ${["jean", "rogue", "storm"].map((theme) => `<button type="button" class="chip ${state.homeTheme === theme ? "on" : ""}" data-action="home-theme" data-theme="${theme}" aria-pressed="${state.homeTheme === theme}">${theme[0].toUpperCase() + theme.slice(1)}</button>`).join("")}
       </div>
       <div class="vault-open-art" role="img" aria-label="Storm vault artwork"></div>
       ${installCard()}
-      ${!state.limited ? `<button type="button" class="btn ghost" data-action="limited-code">Set or change limited code</button>` : ""}
-      ${!state.limited ? `
+      ${state.migrationPaused ? `<p class="error" role="alert">Film migration is paused because a storage write failed, possibly due to low space. Your films are read-only to protect them. Free space or fix storage, then lock and unlock with your full password or recovery phrase to resume.</p>` : ""}
+      ${state.recoveryPasswordUnsaved ? `<p class="error" role="alert">The new password could not be confirmed saved. After fixing storage, use your recovery phrase; your previous password may no longer work.</p>` : ""}
+      ${!readOnly ? `<button type="button" class="btn ghost" data-action="limited-code">Set or change limited code</button>` : ""}
+      ${!readOnly ? `
       <label>Find by tag<input id="tag-query" type="text" value="${esc(state.tagQuery || "")}" placeholder="beach night"></label>
       <button type="button" class="btn" data-action="apply-tag-filter">Filter</button>
       ${state.notice ? `<p class="note notice" role="status">${esc(state.notice)}</p>` : ""}
@@ -380,7 +387,7 @@ const screens = {
       ${(state.people || []).map((person) => `<label>${esc(person.name)}<input data-person="${esc(person.id)}" type="text" value="${esc(person.name)}" maxlength="40"></label>`).join("")}
       ` : `${state.error ? `<p class="error" role="alert">${esc(state.error)}</p>` : ""}`}
       <div class="stack">${cards}</div>
-      ${!state.limited ? `<button type="button" class="btn primary" data-action="new-film">Make a film</button>` : ""}
+      ${!readOnly ? `<button type="button" class="btn primary" data-action="new-film">Make a film</button>` : ""}
       <p class="footer">Saved films stay encrypted on this phone. Closing the app locks it.</p>`;
   },
   "limited-film"() {
@@ -516,7 +523,7 @@ const screens = {
       ${done.originalUrl ? `<label class="slider">Compare<input id="compare-slider" type="range" min="0" max="100" value="100"><span class="val">After</span></label>` : ""}
       <p><b>${esc(done.width)}×${esc(done.height)}</b> · ${Number(done.duration || 0).toFixed(1)}s · H.264</p>
       ${(done.notes || []).map((note) => `<p class="note">${esc(note)}</p>`).join("")}
-      ${!state.limited ? `<div class="stack">
+      ${!state.limited && !state.migrationPaused ? `<div class="stack">
         <button type="button" class="btn share" data-action="show-share">Share a locked copy</button>
         <p class="note">Asks for a share password. The file is a .nenc. It is not the vault password. The other person opens it in the Android app or with the Python tool.</p>
         <button type="button" class="btn ghost" data-action="download">Download an unprotected copy</button>
@@ -690,7 +697,7 @@ function persist() {
 }
 
 async function persistNow() {
-  if (state.limited || !state.vaultKey) throw new Error("Full vault access is required.");
+  if (state.limited || state.migrationPaused || !state.vaultKey) throw new Error("Writable full vault access is required.");
   const projects = state.library.map((project) => structuredClone(project));
   const snapshots = new Map(projects.map((project) => [project.id, JSON.stringify(project)]));
   for (const project of projects) {
@@ -1150,6 +1157,36 @@ async function groupInApp() {
   paint();
 }
 
+async function rememberGalleryFile(file, key) {
+  const free = await freeStorageBytes();
+  const message = spaceMessage(free, file.size || 0);
+  if (message) throw new Error(message);
+  const fileId = crypto.randomUUID();
+  let attemptedChunks = 0;
+  try {
+    if ((file.size || 0) > 8 * 1024 * 1024) {
+      const meta = await encryptBlobChunked(key, file, async (index, part) => {
+        attemptedChunks = index + 1;
+        await kvSet(`file:${fileId}:${index}`, part);
+      });
+      await kvSet(`file:${fileId}:meta`, meta);
+    } else {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const enc = await encryptBytes(key, bytes);
+      await kvSet(`file:${fileId}`, { iv: enc.iv, ct: enc.ct });
+    }
+    state.blobs.set(fileId, file);
+    return fileId;
+  } catch (error) {
+    for (let index = 0; index < attemptedChunks; index++) {
+      try { await kvDel(`file:${fileId}:${index}`); } catch { /* best effort */ }
+    }
+    try { await kvDel(`file:${fileId}:meta`); } catch { /* best effort */ }
+    try { await kvDel(`file:${fileId}`); } catch { /* best effort */ }
+    throw error;
+  }
+}
+
 /**
  * Copy gallery videos into the vault as encrypted clips (with cached tags when known).
  * Checks free space for the whole batch first; stops cleanly on the first failure.
@@ -1166,6 +1203,7 @@ async function importGalleryVideos(items, keepInMemory, destinationFor) {
   let error = "";
   let skipped = 0;
   const prints = knownPrints();
+  try {
   for (const [index, item] of items.entries()) {
     if (!state.vaultKey) break;
     state.working = `Importing ${index + 1} of ${items.length}: ${item.name || "video"}… Keep this screen open.`;
@@ -1183,18 +1221,13 @@ async function importGalleryVideos(items, keepInMemory, destinationFor) {
       }
       prints.add(print);
       let fileId;
-      if (destinationFor) {
-        const key = await filmKeyFor(destinationFor(clips.length, item));
-        try {
-          fileId = await rememberFile(file, key);
-        } finally {
-          key.fill(0);
-        }
-        if (!keepInMemory) state.blobs.delete(fileId);
-      } else {
-        fileId = crypto.randomUUID();
-        state.blobs.set(fileId, file);
+      const key = await filmKeyFor(destinationFor(clips.length, item));
+      try {
+        fileId = await rememberGalleryFile(file, key);
+      } finally {
+        key.fill(0);
       }
+      if (!keepInMemory) state.blobs.delete(fileId);
       const hit = cache[galleryKey(item)];
       clips.push({
         id: crypto.randomUUID(),
@@ -1222,18 +1255,10 @@ async function importGalleryVideos(items, keepInMemory, destinationFor) {
       break;
     }
   }
-  await stayAwake(false);
-  return { clips, error, skipped };
-}
-
-async function persistImportsAlone(clips) {
-  for (const batch of importBatches(clips)) {
-    const project = blankDraft();
-    project.name = batch.name;
-    project.clips = batch.items;
-    upsert(project);
+  } finally {
+    await stayAwake(false);
   }
-  await persist();
+  return { clips, error, skipped };
 }
 
 function blobFor(meta) {
@@ -1298,6 +1323,8 @@ function clearSession() {
   state.vaultKey = null;
   state.limitedKey = null;
   state.limited = false;
+  state.migrationPaused = false;
+  state.recoveryPasswordUnsaved = false;
   state.slotId = null;
   for (const item of state.previewUrls) URL.revokeObjectURL(item.url);
   state.previewUrls = [];
@@ -1552,7 +1579,7 @@ const actions = {
     if (!project) return;
     await hydrate(project);
     if (generation !== sessionGeneration) return;
-    if (state.limited && !(project.status === "ready" && project.output)) {
+    if ((state.limited || state.migrationPaused) && !(project.status === "ready" && project.output)) {
       for (const item of state.previewUrls) URL.revokeObjectURL(item.url);
       state.previewUrls = project.clips.filter((clip) => state.blobs.has(clip.fileId)).map((clip) => ({
         url: URL.createObjectURL(state.blobs.get(clip.fileId)), kind: clip.kind, name: clip.name,
@@ -2023,15 +2050,22 @@ const actions = {
     if (!s) return;
     const chosen = [];
     const seen = new Set();
+    const anchors = new Set();
+    const precedingAnchors = new Map();
     for (const group of s.groups) {
+      if (group.clip) anchors.add(group.clip.fileId);
       for (const item of group.matches) {
         if (s.selected.has(item.key) && !seen.has(item.key)) {
           seen.add(item.key);
           chosen.push(item);
+          precedingAnchors.set(item.key, anchors.size);
         }
       }
     }
-    const { clips, error, skipped } = await importGalleryVideos(chosen, false);
+    const destinations = [];
+    const destination = (index) => destinations[index] ||= blankDraft();
+    const { clips, error, skipped } = await importGalleryVideos(chosen, false, (index, item) =>
+      destination(Math.floor((index + precedingAnchors.get(item.key)) / 8)));
     const byKey = new Map(clips.map((clip) => [clip.sourceKey, clip]));
     const ordered = [];
     const used = new Set();
@@ -2051,19 +2085,63 @@ const actions = {
     }
     state.similar = null;
     if (ordered.length < 2) {
-      if (clips.length) await persistImportsAlone(clips);
+      if (clips.length) {
+        const batch = importBatches(clips)[0];
+        const project = destination(0);
+        project.name = batch.name;
+        project.clips = batch.items;
+        upsert(project);
+        await persist();
+      }
       state.error = error || "Pick at least one match to make a Similar clips film.";
       state.screen = "library";
       paint();
       return;
     }
-    const films = similarFilms(ordered).map((film) => {
-      const draft = blankDraft();
+    const imported = new Set(clips.map((clip) => clip.fileId));
+    const films = similarFilms(ordered).map((film, index) => {
+      const draft = destination(index);
       draft.name = film.name;
       draft.clips = film.clips;
-      upsert(draft);
       return draft;
     });
+    const newFileIds = clips.map((clip) => clip.fileId);
+    try {
+      for (const film of films) {
+        for (const clip of film.clips) {
+          if (imported.has(clip.fileId)) continue;
+          const owner = state.library.find((project) => project.clips.some((item) => item.fileId === clip.fileId));
+          if (!owner) throw new Error("A clip is missing from this phone.");
+          const originalId = clip.fileId;
+          const wasLoaded = state.blobs.has(originalId);
+          try {
+            await hydrate({ filmKey: owner.filmKey, clips: [clip], music: null, output: null });
+            const blob = state.blobs.get(originalId);
+            if (!blob) throw new Error("A clip is missing from this phone.");
+            const key = await filmKeyFor(film);
+            try {
+              clip.fileId = await rememberGalleryFile(blob, key);
+              newFileIds.push(clip.fileId);
+              state.blobs.delete(clip.fileId);
+            } finally {
+              key.fill(0);
+            }
+          } finally {
+            if (!wasLoaded) state.blobs.delete(originalId);
+          }
+        }
+      }
+    } catch (err) {
+      for (const fileId of newFileIds) {
+        state.blobs.delete(fileId);
+        try { await deleteStored(fileId); } catch { /* best effort */ }
+      }
+      state.error = friendly(err);
+      state.screen = "library";
+      paint();
+      return;
+    }
+    for (const film of films) upsert(film);
     await persist();
     state.draft = state.library.find((project) => project.id === films[0].id);
     state.screen = "working";
@@ -2116,10 +2194,12 @@ const actions = {
 };
 
 const limitedActions = new Set(["lock", "show-library", "open-project"]);
+const pausedActions = new Set(["lock", "show-library", "open-project", "home-theme"]);
 const serializedActions = new Set(["limited-code", "toggle-limited", "delete-project"]);
 for (const [name, action] of Object.entries(actions)) {
   actions[name] = function (...args) {
     if (state.limited && !limitedActions.has(name)) return;
+    if (state.migrationPaused && !pausedActions.has(name)) return;
     if (serializedActions.has(name)) return serializeVaultWrite(() => action.apply(this, args));
     return action.apply(this, args);
   };
@@ -2160,7 +2240,7 @@ app.addEventListener("submit", async (event) => {
   const form = event.target.closest("form");
   if (!form) return;
   event.preventDefault();
-  if (state.limited) return;
+  if (state.limited || state.migrationPaused) return;
   const action = form.dataset.action;
   state.error = "";
   if (action === "create-lock") {
@@ -2246,7 +2326,12 @@ app.addEventListener("submit", async (event) => {
       state.limitedKey = opened.limitedKey || null;
       state.limited = Boolean(opened.limited);
       state.slotId = opened.slotId || null;
-      await kvSet("vault", opened.record);
+      try {
+        await kvSet("vault", opened.record);
+      } catch {
+        // Successful authentication is usable, but nothing else may be written.
+        state.migrationPaused = true;
+      }
       await loadLibrary();
       state.screen = "library";
       paint();
@@ -2271,11 +2356,19 @@ app.addEventListener("submit", async (event) => {
     try {
       await vaultWrites;
       state.record = await kvGet("vault");
+      const previousRecord = state.record;
       const opened = await recover(state.record, phrase, password);
       state.record = opened.record;
       state.vaultKey = opened.vaultKey;
       state.slotId = opened.slotId || null;
-      await kvSet("vault", opened.record);
+      try {
+        await kvSet("vault", opened.record);
+      } catch {
+        // The password update may not have committed; never claim it was saved.
+        state.record = previousRecord;
+        state.migrationPaused = true;
+        state.recoveryPasswordUnsaved = true;
+      }
       await loadLibrary();
       state.screen = "library";
       paint();
@@ -2303,7 +2396,7 @@ app.addEventListener("submit", async (event) => {
 });
 
 app.addEventListener("input", (event) => {
-  if (state.limited) return;
+  if (state.limited || state.migrationPaused) return;
   const input = event.target;
   if (input.id === "compare-slider") {
     const before = document.querySelector("[data-compare=before]");
@@ -2346,7 +2439,7 @@ app.addEventListener("play", (event) => {
 }, true);
 
 app.addEventListener("change", async (event) => {
-  if (state.limited) return;
+  if (state.limited || state.migrationPaused) return;
   const pick = event.target?.dataset;
   if (pick?.galleryPick != null && state.gallery) {
     const id = Number(pick.galleryPick);
@@ -2547,9 +2640,15 @@ async function loadLibrary() {
         // A legacy library belonging to another slot must remain untouched.
       }
       if (matches) {
-        await kvSet(libraryKey(), legacy);
-        await kvDel("library");
         saved = legacy;
+        if (!state.migrationPaused) {
+          try {
+            await kvSet(libraryKey(), legacy);
+            await kvDel("library");
+          } catch {
+            state.migrationPaused = true;
+          }
+        }
       }
     }
   }
@@ -2563,18 +2662,31 @@ async function loadLibrary() {
   const parsed = JSON.parse(new TextDecoder().decode(bytes));
   state.library = parsed.projects || [];
   state.people = parsed.people || [];
-  state.library = await migrateLibrary({
-    projects: state.library,
-    vaultKey: state.vaultKey,
-    journalKey: `migration:${state.slotId || "legacy"}`,
-    get: kvGet,
-    set: kvSet,
-    del: kvDel,
-    saveLibrary: async (projects) => {
-      const payload = new TextEncoder().encode(JSON.stringify({ projects, people: state.people }));
-      await kvSet(libraryKey(), await encryptBytes(state.vaultKey, payload));
-    },
-  });
+  if (state.migrationPaused) return;
+  try {
+    state.library = await migrateLibrary({
+      projects: state.library,
+      vaultKey: state.vaultKey,
+      journalKey: `migration:${state.slotId || "legacy"}`,
+      get: kvGet,
+      set: kvSet,
+      del: kvDel,
+      saveLibrary: async (projects) => {
+        const payload = new TextEncoder().encode(JSON.stringify({ projects, people: state.people }));
+        const encrypted = await encryptBytes(state.vaultKey, payload);
+        await migrationStorageWrite(() => kvSet(libraryKey(), encrypted));
+      },
+    });
+  } catch (error) {
+    if (!(error instanceof MigrationStorageError)) throw error;
+    // A write may have succeeded before reporting failure; reload the durable
+    // library rather than exposing the migration's stale in-memory snapshot.
+    const durable = await kvGet(libraryKey());
+    const reloaded = JSON.parse(new TextDecoder().decode(await decryptBytes(state.vaultKey, durable)));
+    state.library = reloaded.projects || [];
+    state.people = reloaded.people || [];
+    state.migrationPaused = true;
+  }
 }
 
 window.addEventListener("beforeinstallprompt", (event) => {

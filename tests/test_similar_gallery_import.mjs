@@ -1,0 +1,251 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+
+import { galleryKey, importBatches, similarFilms, totalBytes } from "../web/src/gallery.mjs";
+import { encryptBlobChunked } from "../web/src/blobs.mjs";
+import { createFilmKey, decryptBytes, encryptBytes, openFilmKey } from "../web/src/vault.mjs";
+
+const source = await readFile(new URL("../web/src/main.js", import.meta.url), "utf8");
+const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+const importSource = section("async function rememberGalleryFile(", "\nfunction blobFor(");
+const inspectSource = section("function inspectFile(", "\nasync function loadLibrary(");
+const handlerSource = section('  async "similar-import"()', '  async "share-locked"()');
+const galleryHandlerSource = section('  async "gallery-import"()', '  async "find-duplicates"()');
+const factory = new Function("env", `
+  const { state, freeStorageBytes, spaceMessage, totalBytes, loadGalleryCache, stayAwake,
+    knownPrints, paint, fetch, galleryUrl, File, fingerprint, filmKeyFor, encryptBytes,
+    encryptBlobChunked, kvSet, kvDel, deleteStored,
+    galleryKey, friendly, importBatches, blankDraft, similarFilms, hydrate, upsert, persist,
+    document, URL } = env;
+  ${inspectSource}
+  ${importSource}
+  return { rememberGalleryFile, importGalleryVideos, action: { ${handlerSource} }["similar-import"],
+    galleryAction: { ${galleryHandlerSource} }["gallery-import"] };
+`);
+
+async function harness({ items, groups, selected, failure, duplicate = new Set(), missingAnchor = false, lowSpace = false, inspectFailure, failWriteSuffix, failPersistAfterCommit = false }) {
+  const vaultKey = crypto.getRandomValues(new Uint8Array(32));
+  const store = new Map();
+  const state = {
+    vaultKey, library: [], blobs: new Map(), galleryCache: {}, screen: "similar", error: "",
+    similar: { groups, selected: new Set(selected) },
+  };
+  let peak = 0;
+  let activeUrls = 0;
+  let peakUrls = 0;
+  const urls = new Map();
+  let persisted;
+  let reads = 0;
+  const nativeSet = state.blobs.set.bind(state.blobs);
+  state.blobs.set = (key, blob) => {
+    nativeSet(key, blob);
+    peak = Math.max(peak, new Set(state.blobs.values()).size);
+    return state.blobs;
+  };
+  for (const group of groups) {
+    if (!group.clip || state.library.some((p) => p.id === group.clip.projectId)) continue;
+    const key = await createFilmKey(vaultKey);
+    const file = new TextEncoder().encode(`anchor ${group.clip.fileId}`);
+    store.set(group.clip.fileId, await encryptBytes(key.key, file));
+    key.key.fill(0);
+    state.library.push({ id: group.clip.projectId, filmKey: key.fullWrap, clips: [group.clip] });
+  }
+  const env = {
+    state, totalBytes, galleryKey, importBatches, similarFilms, File,
+    freeStorageBytes: async () => null, spaceMessage: () => lowSpace ? "Not enough space for that video" : null,
+    loadGalleryCache: async () => ({}), stayAwake: async () => {},
+    knownPrints: () => new Set(duplicate), paint: () => {},
+    galleryUrl: (id) => id,
+    fetch: async (id) => {
+      reads++;
+      if (id === failure) return { ok: false };
+      return { ok: true, blob: async () => new Blob([new Uint8Array(65536).fill(id % 251)]) };
+    },
+    fingerprint: async (file) => file.name,
+    filmKeyFor: async (project) => {
+      if (project.filmKey) return openFilmKey(vaultKey, project.filmKey);
+      const created = await createFilmKey(vaultKey);
+      project.filmKey = created.fullWrap;
+      return created.key;
+    },
+    encryptBytes, encryptBlobChunked,
+    kvSet: async (key, value) => {
+      store.set(key.slice(5), value);
+      if (failWriteSuffix && key.endsWith(failWriteSuffix)) throw new Error("storage write failed");
+    },
+    kvDel: async (key) => { store.delete(key.slice(5)); },
+    deleteStored: async (id) => {
+      const meta = store.get(`${id}:meta`);
+      for (let index = 0; index < (meta?.chunks || 0); index++) store.delete(`${id}:${index}`);
+      store.delete(`${id}:meta`);
+      store.delete(id);
+    },
+    hydrate: async (project) => {
+      const clip = project.clips[0];
+      if (missingAnchor === true || missingAnchor === clip.fileId) throw new Error("anchor missing");
+      if (state.blobs.has(clip.fileId)) return;
+      const key = await openFilmKey(vaultKey, project.filmKey);
+      try {
+        state.blobs.set(clip.fileId, new Blob([await decryptBytes(key, store.get(clip.fileId))]));
+      } finally { key.fill(0); }
+    },
+    blankDraft: () => ({ id: crypto.randomUUID(), clips: [], music: null, output: null }),
+    upsert: (project) => state.library.unshift(structuredClone(project)),
+    persist: async () => {
+      persisted = structuredClone(state.library);
+      if (failPersistAfterCommit) throw new Error("ambiguous persistence failure");
+    },
+    friendly: (error) => error.message,
+    document: {
+      createElement: () => ({
+        duration: 2, videoWidth: 640, videoHeight: 480,
+        set src(value) { queueMicrotask(() => urls.get(value)?.name === inspectFailure ? this.onerror() : this.onloadedmetadata()); },
+      }),
+    },
+    URL: {
+      createObjectURL: (file) => { activeUrls++; peakUrls = Math.max(peakUrls, activeUrls); urls.set("blob:test", file); return "blob:test"; },
+      revokeObjectURL: (url) => { activeUrls--; urls.delete(url); },
+    },
+  };
+  const { action, galleryAction, rememberGalleryFile } = factory(env);
+  return { state, store, vaultKey, action, galleryAction, rememberGalleryFile, stats: () => ({ peak, peakUrls, activeUrls, reads, persisted }) };
+}
+
+const item = (id) => ({ id, key: `${id}:1`, modified: 1, name: `video-${id}.mp4` });
+const anchor = (id) => ({ fileId: `anchor-${id}`, id: `clip-${id}`, projectId: `owner-${id}`, projectName: "Original", type: "video/mp4" });
+
+test("large similar import retains at most one temporary file and encrypts directly for each film", async () => {
+  const items = Array.from({ length: 160 }, (_, i) => item(i + 1));
+  const groups = [{ clip: anchor(1), matches: items.slice(0, 79) }, { clip: anchor(2), matches: items.slice(79) }];
+  const h = await harness({ items, groups, selected: items.map((x) => x.key) });
+  await h.action();
+  const { peak, peakUrls, activeUrls, persisted, reads } = h.stats();
+  assert.equal(reads, 160);
+  assert.equal(peak, 1);
+  assert.equal(peakUrls, 1);
+  assert.equal(activeUrls, 0);
+  assert.equal(h.state.blobs.size, 1, "opening the first film hydrates one file in this harness");
+  const films = persisted.filter((project) => project.name?.startsWith("Similar clips")).reverse();
+  assert.deepEqual(films.map((film) => film.clips.length), [...Array(20).fill(8), 2]);
+  const ordered = films.flatMap((film) => film.clips);
+  assert.equal(ordered[0].id, "clip-1");
+  assert.equal(ordered[80].id, "clip-2");
+  const firstKey = await openFilmKey(h.vaultKey, films[0].filmKey);
+  const secondKey = await openFilmKey(h.vaultKey, films[1].filmKey);
+  for (const film of films) {
+    const key = await openFilmKey(h.vaultKey, film.filmKey);
+    for (const clip of film.clips) {
+      const ciphertext = h.store.get(clip.fileId);
+      const plaintext = await decryptBytes(key, ciphertext);
+      assert.ok(plaintext.length > 0);
+      await assert.rejects(() => decryptBytes(h.vaultKey, ciphertext));
+    }
+    key.fill(0);
+  }
+  await assert.rejects(() => decryptBytes(secondKey, h.store.get(films[0].clips[1].fileId)));
+  assert.notDeepEqual(firstKey, secondKey);
+  assert.ok(h.store.has("anchor-1"), "original anchor remains intact");
+  firstKey.fill(0);
+  secondKey.fill(0);
+});
+
+test("selection, repeated matches, duplicate skips and read failures keep the existing ordering", async () => {
+  const items = Array.from({ length: 12 }, (_, i) => item(i + 1));
+  const groups = [
+    { clip: anchor(1), matches: items.slice(0, 6) },
+    { clip: anchor(1), matches: [items[0], ...items.slice(6)] },
+    { clip: anchor(2), matches: [] },
+  ];
+  const h = await harness({ items, groups, selected: items.filter((x) => x.id !== 2).map((x) => x.key), duplicate: new Set(["video-3.mp4"]), failure: 12 });
+  await h.action();
+  const films = h.stats().persisted.filter((project) => project.name?.startsWith("Similar clips")).reverse();
+  assert.deepEqual(films.flatMap((film) => film.clips.map((clip) => clip.sourceKey || clip.id)),
+    ["clip-1", "1:1", "4:1", "5:1", "6:1", "7:1", "8:1", "9:1", "10:1", "11:1", "clip-2"]);
+  for (const film of films) {
+    const key = await openFilmKey(h.vaultKey, film.filmKey);
+    for (const clip of film.clips) {
+      const plaintext = await decryptBytes(key, h.store.get(clip.fileId));
+      if (clip.sourceKey) assert.equal(plaintext[0], Number(clip.sourceKey.split(":")[0]));
+      await assert.rejects(() => decryptBytes(h.vaultKey, h.store.get(clip.fileId)));
+    }
+    key.fill(0);
+  }
+  assert.match(h.state.error, /Imported 9 of 11/);
+  assert.equal(h.stats().activeUrls, 0);
+  assert.ok(h.store.has("anchor-1"));
+});
+
+test("single successful import becomes an Imported film; anchor copy failure never saves a broken film", async () => {
+  const items = [item(1), item(2)];
+  const h = await harness({ items, groups: [{ clip: null, matches: items }], selected: items.map((x) => x.key), failure: 2 });
+  await h.action();
+  const film = h.stats().persisted.find((project) => project.name?.startsWith("Imported "));
+  const key = await openFilmKey(h.vaultKey, film.filmKey);
+  assert.ok((await decryptBytes(key, h.store.get(film.clips[0].fileId))).length);
+  assert.match(h.state.error, /Imported 1 of 2/);
+
+  const broken = await harness({ items, groups: [{ clip: anchor(1), matches: items }, { clip: anchor(2), matches: [] }], selected: items.map((x) => x.key), missingAnchor: "anchor-2" });
+  await broken.action();
+  assert.equal(broken.stats().persisted, undefined);
+  assert.equal(broken.state.library.length, 2);
+  assert.ok(broken.store.has("anchor-1"));
+  assert.ok(broken.store.has("anchor-2"));
+  assert.equal(broken.store.size, 2, "failed anchor copy removes imported and previously copied ciphertext");
+  assert.match(broken.state.error, /anchor missing/);
+});
+
+test("low space and metadata errors stop safely without retaining object URLs", async () => {
+  const items = [item(1), item(2), item(3)];
+  const groups = [{ clip: null, matches: items }];
+  const low = await harness({ items, groups, selected: items.map((x) => x.key), lowSpace: true });
+  await low.action();
+  assert.equal(low.stats().reads, 0);
+  assert.equal(low.stats().persisted, undefined);
+  assert.equal(low.stats().activeUrls, 0);
+  assert.match(low.state.error, /Not enough space/);
+  const bad = await harness({ items, groups, selected: items.map((x) => x.key), inspectFailure: "video-2.mp4" });
+  await bad.action();
+  assert.equal(bad.stats().reads, 2);
+  assert.equal(bad.stats().activeUrls, 0);
+  assert.match(bad.state.error, /could not be opened.*Imported 1 of 3/);
+  assert.equal(bad.stats().persisted.find((project) => project.name?.startsWith("Imported ")).clips.length, 1);
+});
+
+test("failed chunk and metadata writes remove all attempted ciphertext", async () => {
+  for (const suffix of [":1", ":meta"]) {
+    const h = await harness({ items: [], groups: [], selected: [], failWriteSuffix: suffix });
+    const file = new File([new Uint8Array(9 * 1024 * 1024)], "large.mp4", { type: "video/mp4" });
+    await assert.rejects(() => h.rememberGalleryFile(file, h.vaultKey), /storage write failed/);
+    assert.equal(h.store.size, 0, suffix);
+    assert.equal(h.state.blobs.size, 0);
+  }
+});
+
+test("ambiguous library commit never removes potentially committed media", async () => {
+  const items = [item(1), item(2)];
+  const h = await harness({ items, groups: [{ clip: anchor(1), matches: items }], selected: items.map((x) => x.key), failPersistAfterCommit: true });
+  await assert.rejects(() => h.action(), /ambiguous persistence failure/);
+  const film = h.stats().persisted.find((project) => project.name === "Similar clips");
+  const key = await openFilmKey(h.vaultKey, film.filmKey);
+  for (const clip of film.clips) assert.ok((await decryptBytes(key, h.store.get(clip.fileId))).length);
+  assert.ok(h.store.has("anchor-1"));
+  key.fill(0);
+});
+
+test("regular gallery import retains its eight-clip batching and destination keys", async () => {
+  const items = Array.from({ length: 10 }, (_, i) => item(i + 1));
+  const h = await harness({ items, groups: [], selected: [] });
+  h.state.galleryFrom = "library";
+  h.state.gallery = { items, selected: new Set(items.map((entry) => entry.id)) };
+  await h.galleryAction();
+  const films = h.stats().persisted.filter((film) => film.name?.startsWith("Imported ")).reverse();
+  assert.deepEqual(films.map((film) => film.clips.length), [8, 2]);
+  for (const film of films) {
+    const key = await openFilmKey(h.vaultKey, film.filmKey);
+    for (const clip of film.clips) assert.equal((await decryptBytes(key, h.store.get(clip.fileId)))[0], Number(clip.sourceKey.split(":")[0]));
+    key.fill(0);
+  }
+  assert.equal(h.stats().activeUrls, 0);
+  assert.equal(h.state.blobs.size, 0);
+});
