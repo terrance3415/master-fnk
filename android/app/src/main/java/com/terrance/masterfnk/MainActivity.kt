@@ -1,299 +1,384 @@
 package com.terrance.masterfnk
 
+import android.annotation.SuppressLint
+import android.content.ContentValues
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.os.StatFs
-import android.provider.OpenableColumns
-import android.view.View
-import android.widget.MediaController
-import android.widget.ProgressBar
-import android.widget.TextView
-import android.widget.VideoView
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Base64
+import android.webkit.JavascriptInterface
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
-import com.google.android.material.button.MaterialButton
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewAssetLoader
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.google.android.material.textfield.TextInputEditText
-import com.terrance.nitrate.DecryptionException
-import com.terrance.nitrate.NitrateCrypto
+import java.io.ByteArrayInputStream
 import java.io.File
-import java.util.concurrent.Executors
+import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
+/**
+ * The full Master FNK studio (import, enhance, edit, stitch, export, vault, v17 UI),
+ * served offline from APK assets at https://appassets.androidplatform.net/.
+ * Nothing is fetched from the network; the app has no INTERNET permission.
+ */
 class MainActivity : AppCompatActivity() {
-    private val io = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "nitrate").apply { isDaemon = true }
-    }
-    private var playback: File? = null
-    private var pendingPlain: Uri? = null
+    private lateinit var web: WebView
+    private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingExport: Export? = null
 
-    private val openLocked = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) askPassword(confirm = false) { password -> decryptAndPlay(uri, password) }
+    private val pickOneMedia = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        deliver(listOfNotNull(uri))
     }
-    private val openPlain = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) askPassword(confirm = true) { password ->
-            pendingPlain = uri
-            createLocked.launch(suggestedName(uri))
-            pendingPassword = password
+    private val pickManyMedia = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
+        deliver(uris)
+    }
+    private val openOne = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        deliver(listOfNotNull(uri))
+    }
+    private val openMany = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        deliver(uris)
+    }
+    private val saveAs = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val export = pendingExport
+        pendingExport = null
+        val dest = result.data?.data
+        if (export == null) return@registerForActivityResult
+        if (dest == null) {
+            export.file.delete()
+            return@registerForActivityResult
+        }
+        try {
+            contentResolver.openOutputStream(dest)?.use { out -> export.file.inputStream().use { it.copyTo(out) } }
+            toast("Saved ${export.name}")
+        } catch (error: Throwable) {
+            toast("Could not save: ${error.message ?: "unknown error"}")
+        } finally {
+            export.file.delete()
         }
     }
-    private val openSharePlain = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) confirmPlainShare(uri)
-    }
-    private val createLocked = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        val source = pendingPlain
-        val password = pendingPassword
-        pendingPlain = null
-        pendingPassword = null
-        if (uri != null && source != null && password != null) encryptTo(source, uri, password, shareAfter = true)
-    }
 
-    private var pendingPassword: String? = null
-
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
-        sweepPlayback()
-        findViewById<MaterialButton>(R.id.openButton).setOnClickListener {
-            openLocked.launch(arrayOf("*/*"))
+        sweepExports()
+        web = WebView(this)
+        web.setBackgroundColor(0xFF130D19.toInt())
+        setContentView(web)
+        Insets.pad(web)
+
+        val loader = WebViewAssetLoader.Builder()
+            .setDomain(HOST)
+            .addPathHandler("/", StudioAssets(this))
+            .build()
+
+        web.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true // localStorage + IndexedDB (vault, drafts, films)
+            allowFileAccess = false
+            allowContentAccess = false
+            mediaPlaybackRequiresUserGesture = false
+            setSupportMultipleWindows(false)
+            setSupportZoom(false)
         }
-        findViewById<MaterialButton>(R.id.lockButton).setOnClickListener {
-            openPlain.launch(arrayOf("video/*", "application/octet-stream", "*/*"))
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+            WebSettingsCompat.setAlgorithmicDarkeningAllowed(web.settings, false)
         }
-        findViewById<MaterialButton>(R.id.sharePlainButton).setOnClickListener {
-            openSharePlain.launch(arrayOf("video/*", "*/*"))
+        web.addJavascriptInterface(Bridge(), "FnkAndroid")
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(web, SHIM, setOf(ORIGIN))
         }
-        findViewById<MaterialButton>(R.id.doneButton).setOnClickListener { deletePlayback() }
+
+        web.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                val scheme = request.url.scheme
+                if ((scheme == "http" || scheme == "https") && request.url.host != HOST) return blocked()
+                return loader.shouldInterceptRequest(request.url)
+            }
+
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                request.url.host != HOST // stay inside the bundled studio
+
+            override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                    view.evaluateJavascript(SHIM, null)
+                }
+            }
+        }
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                view: WebView,
+                callback: ValueCallback<Array<Uri>>,
+                params: FileChooserParams,
+            ): Boolean {
+                fileCallback?.onReceiveValue(null)
+                fileCallback = callback
+                launchPicker(params)
+                return true
+            }
+        }
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (web.canGoBack()) web.goBack() else finish()
+            }
+        })
+
+        if (savedInstanceState != null) web.restoreState(savedInstanceState)
+        if (web.url == null) web.loadUrl("$ORIGIN/index.html")
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        web.saveState(outState)
     }
 
     override fun onDestroy() {
-        if (isFinishing) deletePlayback()
+        fileCallback?.onReceiveValue(null)
+        fileCallback = null
+        web.destroy()
         super.onDestroy()
     }
 
-    private fun askPassword(confirm: Boolean, onOk: (String) -> Unit) {
-        val view = layoutInflater.inflate(R.layout.dialog_password, null)
-        val password = view.findViewById<TextInputEditText>(R.id.password)
-        val repeatLayout = view.findViewById<View>(R.id.repeatLayout)
-        val repeat = view.findViewById<TextInputEditText>(R.id.repeat)
-        val hint = view.findViewById<TextView>(R.id.passwordHint)
-        repeatLayout.visibility = if (confirm) View.VISIBLE else View.GONE
-        hint.text = if (confirm) {
-            "At least 8 characters. This phone uses the lighter lock so it can open the file later. The password is not saved."
+    /** System Photo Picker for photos/videos (no storage permission), document picker for anything else. */
+    private fun launchPicker(params: WebChromeClient.FileChooserParams) {
+        val types = params.acceptTypes.flatMap { it.split(',') }.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        val multiple = params.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        val visualOnly = types.isNotEmpty() && types.all { it.startsWith("image/") || it.startsWith("video/") }
+        try {
+            if (visualOnly) {
+                val images = types.any { it.startsWith("image/") }
+                val videos = types.any { it.startsWith("video/") }
+                val kind = when {
+                    images && videos -> ActivityResultContracts.PickVisualMedia.ImageAndVideo
+                    videos -> ActivityResultContracts.PickVisualMedia.VideoOnly
+                    else -> ActivityResultContracts.PickVisualMedia.ImageOnly
+                }
+                val request = PickVisualMediaRequest(kind)
+                if (multiple) pickManyMedia.launch(request) else pickOneMedia.launch(request)
+            } else {
+                val mimes = types.filter { it.contains('/') }.ifEmpty { listOf("*/*") }.toTypedArray()
+                if (multiple) openMany.launch(mimes) else openOne.launch(mimes)
+            }
+        } catch (error: Throwable) {
+            deliver(emptyList())
+            toast("No file picker is available on this phone.")
+        }
+    }
+
+    private fun deliver(uris: List<Uri>) {
+        val callback = fileCallback ?: return
+        fileCallback = null
+        callback.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+    }
+
+    private class Export(val name: String, val mime: String, val file: File)
+
+    /** Receives finished films, captions and .nenc files from the page (see SHIM). Runs on the JS bridge thread. */
+    private inner class Bridge {
+        private val next = AtomicInteger(1)
+        private val open = ConcurrentHashMap<Int, Pair<Export, FileOutputStream>>()
+
+        @JavascriptInterface
+        fun begin(name: String, mime: String): Int {
+            val id = next.getAndIncrement()
+            val safe = name.replace(Regex("[^A-Za-z0-9._ -]"), "_").take(80).ifBlank { "film.mp4" }
+            val dir = File(cacheDir, "exports").apply { mkdirs() }
+            val file = File(dir, "$id-$safe")
+            open[id] = Export(safe, mime.ifBlank { guessMime(safe) }, file) to FileOutputStream(file)
+            return id
+        }
+
+        @JavascriptInterface
+        fun chunk(id: Int, base64: String) {
+            val entry = open[id] ?: return
+            entry.second.write(Base64.decode(base64, Base64.DEFAULT))
+        }
+
+        @JavascriptInterface
+        fun finish(id: Int) {
+            val (export, stream) = open.remove(id) ?: return
+            stream.close()
+            runOnUiThread { if (!isDestroyed) offer(export) }
+        }
+
+        @JavascriptInterface
+        fun fail(id: Int) {
+            open.remove(id)?.let { (export, stream) ->
+                stream.close()
+                export.file.delete()
+            }
+        }
+
+        @JavascriptInterface
+        fun openLockedFile() {
+            runOnUiThread { startActivity(Intent(this@MainActivity, NencActivity::class.java)) }
+        }
+    }
+
+    private fun offer(export: Export) {
+        val media = export.mime.startsWith("video/") || export.mime.startsWith("image/")
+        val builder = MaterialAlertDialogBuilder(this)
+            .setTitle(export.name)
+            .setMessage(
+                if (export.name.endsWith(".nenc")) "Locked file ready. Share it or save a copy."
+                else "Ready. Save it to this phone or share it."
+            )
+            .setNeutralButton("Cancel") { _, _ -> export.file.delete() }
+            .setNegativeButton("Share") { _, _ -> share(export) }
+        if (media && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setPositiveButton("Save to Gallery") { _, _ -> saveToGallery(export) }
         } else {
-            "The password that locked this file."
-        }
-        val dialog = MaterialAlertDialogBuilder(this)
-            .setTitle(if (confirm) "Choose a password" else "Password")
-            .setView(view)
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Continue", null)
-            .create()
-        dialog.setOnShowListener {
-            dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val first = password.text?.toString().orEmpty()
-                if (confirm && first.length < 8) {
-                    hint.text = "Use at least 8 characters."
-                    return@setOnClickListener
-                }
-                if (confirm && first != repeat.text?.toString().orEmpty()) {
-                    hint.text = "Those passwords do not match."
-                    return@setOnClickListener
-                }
-                if (!confirm && first.isEmpty()) {
-                    hint.text = "Type the password."
-                    return@setOnClickListener
-                }
-                dialog.dismiss()
-                onOk(first)
+            builder.setPositiveButton("Save as…") { _, _ ->
+                pendingExport = export
+                saveAs.launch(
+                    Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = export.mime
+                        putExtra(Intent.EXTRA_TITLE, export.name)
+                    },
+                )
             }
         }
-        dialog.show()
+        builder.setCancelable(false).show()
     }
 
-    private fun decryptAndPlay(uri: Uri, password: String) {
-        val status = findViewById<TextView>(R.id.status)
-        runIo {
-            val length = displaySize(uri)
-            val out = File(cacheDir, "playback-${System.currentTimeMillis()}.mp4")
-            if (!hasRoom(out.parentFile ?: cacheDir, length)) {
-                ui { status.text = spaceText(length) }
-                return@runIo
-            }
+    /** API 29+: MediaStore insert into Movies/Pictures needs no storage permission. */
+    private fun saveToGallery(export: Export) {
+        val video = export.mime.startsWith("video/")
+        val collection = if (video) {
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        } else {
+            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, export.name)
+            put(MediaStore.MediaColumns.MIME_TYPE, export.mime)
+            put(
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                (if (video) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES) + "/Master FNK",
+            )
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        Thread {
+            var item: Uri? = null
             try {
-                contentResolver.openInputStream(uri).use { input ->
-                    if (input == null) error("Could not read that file.")
-                    out.outputStream().use { output ->
-                        NitrateCrypto.decryptStream(input, output, password = password)
-                    }
-                }
-                ui { play(out) }
+                item = contentResolver.insert(collection, values) ?: error("Gallery refused the file")
+                contentResolver.openOutputStream(item)?.use { out -> export.file.inputStream().use { it.copyTo(out) } }
+                contentResolver.update(item, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                runOnUiThread { toast("Saved to Gallery › Master FNK") }
             } catch (error: Throwable) {
-                out.delete()
-                throw error
+                item?.let { contentResolver.delete(it, null, null) }
+                runOnUiThread { toast("Could not save: ${error.message ?: "unknown error"}") }
+            } finally {
+                export.file.delete()
             }
-        }
+        }.start()
     }
 
-    private fun encryptTo(source: Uri, dest: Uri, password: String, shareAfter: Boolean) {
-        runIo {
-            val length = displaySize(source)
-            val destFileGuess = length
-            if (!hasRoom(cacheDir, destFileGuess)) {
-                ui { findViewById<TextView>(R.id.status).text = spaceText(destFileGuess) }
-                return@runIo
-            }
-            val temp = File(cacheDir, "share-${System.currentTimeMillis()}.nenc")
-            try {
-                contentResolver.openInputStream(source).use { input ->
-                    if (input == null) error("Could not read that video.")
-                    temp.outputStream().use { output ->
-                        NitrateCrypto.encryptStream(
-                            input,
-                            output,
-                            password = password,
-                            lowMemory = true,
-                        )
-                    }
-                }
-                contentResolver.openOutputStream(dest)?.use { output ->
-                    temp.inputStream().use { input -> input.copyTo(output) }
-                } ?: error("Could not save the locked file.")
-                ui {
-                    findViewById<TextView>(R.id.status).text =
-                        "Locked. Only ciphertext was saved. The password is not on this phone."
-                    if (shareAfter) shareFile(temp, "application/octet-stream") else temp.delete()
-                }
-            } catch (error: Throwable) {
-                temp.delete()
-                contentResolver.delete(dest, null, null)
-                throw error
-            }
-        }
-    }
-
-    private fun confirmPlainShare(uri: Uri) {
-        MaterialAlertDialogBuilder(this)
-            .setTitle("Unprotected copy")
-            .setMessage("Anyone who receives this file can watch it. It is not locked.")
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Share") { _, _ ->
-                val send = Intent(Intent.ACTION_SEND).apply {
-                    type = contentResolver.getType(uri) ?: "video/*"
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                startActivity(Intent.createChooser(send, "Share unprotected video"))
-            }
-            .show()
-    }
-
-    private fun play(file: File) {
-        playback = file
-        val player = findViewById<VideoView>(R.id.player)
-        val done = findViewById<MaterialButton>(R.id.doneButton)
-        player.visibility = View.VISIBLE
-        done.visibility = View.VISIBLE
-        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
-        player.setVideoURI(uri)
-        val controls = MediaController(this)
-        controls.setAnchorView(player)
-        player.setMediaController(controls)
-        player.setOnPreparedListener { it.start() }
-        player.setOnErrorListener { _, _, _ ->
-            findViewById<TextView>(R.id.status).text =
-                "The file unlocked, but this phone could not play it. H.264 MP4 works best."
-            true
-        }
-        findViewById<TextView>(R.id.status).text =
-            "Playing. This unlocked copy stays in the app until you delete it."
-    }
-
-    private fun shareFile(file: File, type: String) {
-        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+    private fun share(export: Export) {
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", export.file)
         val send = Intent(Intent.ACTION_SEND).apply {
-            this.type = type
+            type = export.mime
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        startActivity(Intent.createChooser(send, "Share locked video"))
+        startActivity(Intent.createChooser(send, "Share ${export.name}"))
+        // The cache copy is swept on the next launch so the receiving app can finish reading it.
     }
 
-    private fun runIo(block: () -> Unit) {
-        setBusy(true)
-        io.execute {
-            try {
-                block()
-            } catch (error: Throwable) {
-                ui { findViewById<TextView>(R.id.status).text = friendly(error) }
-            } finally {
-                ui { setBusy(false) }
-            }
+    private fun sweepExports() {
+        File(cacheDir, "exports").listFiles()?.forEach { it.delete() }
+    }
+
+    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+
+    companion object {
+        const val HOST = "appassets.androidplatform.net"
+        const val ORIGIN = "https://$HOST"
+
+        fun guessMime(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+            "mp4" -> "video/mp4"
+            "webm" -> "video/webm"
+            "vtt" -> "text/vtt"
+            "srt" -> "application/x-subrip"
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            else -> "application/octet-stream"
         }
-    }
 
-    private fun setBusy(busy: Boolean) {
-        findViewById<ProgressBar>(R.id.progress).visibility = if (busy) View.VISIBLE else View.GONE
-        findViewById<MaterialButton>(R.id.openButton).isEnabled = !busy
-        findViewById<MaterialButton>(R.id.lockButton).isEnabled = !busy
-        if (busy) findViewById<TextView>(R.id.status).text = "Working on this phone. Keep the screen open."
-    }
+        private fun blocked() = WebResourceResponse("text/plain", "utf-8", 403, "Offline", emptyMap(), ByteArrayInputStream(ByteArray(0)))
 
-    private fun friendly(error: Throwable): String {
-        val raw = error.message.orEmpty()
-        return when {
-            error is OutOfMemoryError ->
-                "This phone ran out of memory. If the video was locked on a computer, it may use the heavy password setup. Lock it again here."
-            raw.contains("bad magic", true) || raw.contains("not a Nitrate", true) ->
-                "That file is not a locked Nitrate video (.nenc or .enc)."
-            error is DecryptionException -> raw.ifBlank { "Could not open that file." }
-            else -> raw.ifBlank { "Something went wrong." }
-        }
-    }
-
-    private fun displaySize(uri: Uri): Long {
-        contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) return cursor.getLong(0)
-        }
-        return 0L
-    }
-
-    private fun suggestedName(uri: Uri): String {
-        var name = "video"
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) name = cursor.getString(0) ?: name
-        }
-        return name.substringBeforeLast('.') + ".nenc"
-    }
-
-    private fun hasRoom(dir: File, bytes: Long): Boolean {
-        if (bytes <= 0) return true
-        val free = StatFs(dir.absolutePath).availableBytes
-        return free > bytes + 32L * 1024L * 1024L
-    }
-
-    private fun spaceText(bytes: Long): String {
-        val mb = (bytes / (1024 * 1024)).coerceAtLeast(1)
-        return "This phone does not have enough free space for that video (about $mb MB plus working room). Delete something and try again."
-    }
-
-    private fun sweepPlayback() {
-        cacheDir.listFiles()?.filter { it.name.startsWith("playback-") }?.forEach { it.delete() }
-    }
-
-    private fun deletePlayback() {
-        val player = findViewById<VideoView>(R.id.player)
-        player.stopPlayback()
-        player.visibility = View.GONE
-        findViewById<MaterialButton>(R.id.doneButton).visibility = View.GONE
-        playback?.delete()
-        playback = null
-    }
-
-    private fun ui(block: () -> Unit) {
-        runOnUiThread {
-            if (!isDestroyed) block()
-        }
+        /**
+         * Runs before the studio's own scripts. Android WebView has no <a download> for blob: URLs
+         * and no navigator.share for files, so downloads are streamed to the native side in chunks.
+         * Also hides the "install this web app" card, which makes no sense inside the app.
+         */
+        val SHIM = """
+            (function () {
+              if (window.__fnkAndroid || !window.FnkAndroid) return;
+              window.__fnkAndroid = true;
+              try { localStorage.setItem("fnk-install-hide", "1"); } catch (e) {}
+              var blobs = new Map();
+              var create = URL.createObjectURL.bind(URL);
+              URL.createObjectURL = function (obj) {
+                var url = create(obj);
+                if (obj instanceof Blob) blobs.set(url, obj);
+                return url;
+              };
+              var revoke = URL.revokeObjectURL.bind(URL);
+              URL.revokeObjectURL = function (url) { setTimeout(function () { blobs.delete(url); }, 60000); revoke(url); };
+              function piece(blob) {
+                return new Promise(function (resolve, reject) {
+                  var reader = new FileReader();
+                  reader.onload = function () { var s = String(reader.result); resolve(s.slice(s.indexOf(",") + 1)); };
+                  reader.onerror = function () { reject(reader.error); };
+                  reader.readAsDataURL(blob);
+                });
+              }
+              async function save(blob, name) {
+                var id = FnkAndroid.begin(name || "film.mp4", blob.type || "");
+                try {
+                  var size = 768 * 1024;
+                  for (var at = 0; at < blob.size; at += size) {
+                    FnkAndroid.chunk(id, await piece(blob.slice(at, at + size)));
+                  }
+                  FnkAndroid.finish(id);
+                } catch (e) {
+                  FnkAndroid.fail(id);
+                  alert("Could not hand the file to Android: " + (e && e.message || e));
+                }
+              }
+              var click = HTMLAnchorElement.prototype.click;
+              HTMLAnchorElement.prototype.click = function () {
+                var blob = this.hasAttribute("download") && blobs.get(this.href);
+                if (blob) { save(blob, this.getAttribute("download")); return; }
+                return click.apply(this, arguments);
+              };
+              document.addEventListener("click", function (event) {
+                var link = event.target && event.target.closest && event.target.closest("a[download]");
+                var blob = link && blobs.get(link.href);
+                if (!blob) return;
+                event.preventDefault();
+                save(blob, link.getAttribute("download"));
+              }, true);
+            })();
+        """.trimIndent()
     }
 }
