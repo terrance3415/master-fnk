@@ -483,6 +483,177 @@ export async function decryptBytes(vaultKey, payload) {
   }
 }
 
+function filmReferences(project) {
+  return [
+    ...(project.clips || []).map((clip) => clip?.fileId),
+    project.music?.fileId,
+    project.output?.fileId,
+  ].map((id) => id || null);
+}
+
+function rewriteFilmReferences(project, replacements, filmKey) {
+  const replace = (item) => item?.fileId && replacements.has(item.fileId)
+    ? { ...item, fileId: replacements.get(item.fileId) }
+    : item;
+  return {
+    ...project,
+    clips: (project.clips || []).map(replace),
+    music: replace(project.music),
+    output: replace(project.output),
+    filmKey,
+  };
+}
+
+function sameReferences(a, b) {
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+function validChunkMeta(meta) {
+  return meta && Number.isSafeInteger(meta.chunks) && meta.chunks > 0
+    && Number.isSafeInteger(meta.bytes) && meta.bytes >= 0;
+}
+
+async function unusedFileId(get) {
+  for (;;) {
+    const id = crypto.randomUUID();
+    if (!await get(`file:${id}`) && !await get(`file:${id}:meta`) && !await get(`file:${id}:0`)) return id;
+  }
+}
+
+async function saveMigrationJournal(journalKey, vaultKey, journal, get, set) {
+  const bytes = new TextEncoder().encode(JSON.stringify(journal));
+  await set(journalKey, await encryptBytes(vaultKey, bytes));
+  const saved = await get(journalKey);
+  if (!saved) throw new Error("Migration journal could not be saved.");
+  const verified = await decryptBytes(vaultKey, saved);
+  if (verified.length !== bytes.length || verified.some((byte, i) => byte !== bytes[i])) {
+    throw new Error("Migration journal could not be verified.");
+  }
+}
+
+async function deleteMigrationKey(key, get, del) {
+  await del(key);
+  if (await get(key) != null) throw new Error("Migration cleanup could not be verified.");
+}
+
+async function copyMigrationFile(file, vaultKey, filmKey, get, set) {
+  const source = `file:${file.oldId}`;
+  const dest = `file:${file.newId}`;
+  let total = 0;
+  const count = file.meta ? file.meta.chunks : 1;
+  for (let index = 0; index < count; index++) {
+    const suffix = file.meta ? `:${index}` : "";
+    const saved = await get(source + suffix);
+    if (!saved) throw new VaultError("A saved piece of this video is missing.", { code: "decrypt" });
+    const plain = await decryptBytes(vaultKey, saved);
+    total += plain.length;
+    await set(dest + suffix, await encryptBytes(filmKey, plain));
+    const written = await get(dest + suffix);
+    if (!written) throw new VaultError("Saved data could not be verified.", { code: "decrypt" });
+    const verified = await decryptBytes(filmKey, written);
+    if (verified.length !== plain.length || verified.some((byte, i) => byte !== plain[i])) {
+      throw new VaultError("Saved data could not be verified.", { code: "decrypt" });
+    }
+  }
+  if (file.meta) {
+    if (total !== file.meta.bytes) throw new VaultError("Saved data has an invalid size.", { code: "decrypt" });
+    await set(`${dest}:meta`, file.meta);
+    const writtenMeta = await get(`${dest}:meta`);
+    if (JSON.stringify(writtenMeta) !== JSON.stringify(file.meta)) {
+      throw new VaultError("Saved data could not be verified.", { code: "decrypt" });
+    }
+  }
+}
+
+/**
+ * Migrate one film at a time. journalKey is a distinct storage key for this
+ * vault slot; saveLibrary must atomically persist the supplied whole library.
+ * On failure callers must reload that durable library before retrying.
+ * No concurrent library or blob changes may occur while migration is active.
+ */
+export async function migrateLibrary({ projects, vaultKey, journalKey, get, set, del, saveLibrary }) {
+  if (!Array.isArray(projects) || typeof journalKey !== "string" || !journalKey
+    || ![get, set, del, saveLibrary].every((fn) => typeof fn === "function")) {
+    throw new TypeError("Invalid migration arguments.");
+  }
+  if (new Set(projects.map((project) => project.id)).size !== projects.length
+    || projects.some((project) => typeof project.id !== "string" || !project.id)) {
+    throw new Error("Film IDs must be unique and nonempty.");
+  }
+
+  let current = projects;
+  const savedJournal = await get(journalKey);
+  let journal = savedJournal
+    ? JSON.parse(new TextDecoder().decode(await decryptBytes(vaultKey, savedJournal)))
+    : null;
+
+  for (;;) {
+    if (!journal) {
+      const project = current.find((item) => !item.filmKey);
+      if (!project) return current;
+      const references = filmReferences(project);
+      const files = [];
+      for (const oldId of new Set(references.filter(Boolean))) {
+        if (typeof oldId !== "string") throw new Error("Invalid file ID.");
+        const meta = await get(`file:${oldId}:meta`);
+        if (meta && !validChunkMeta(meta)) throw new Error("Invalid saved file metadata.");
+        if (!meta && !await get(`file:${oldId}`)) {
+          throw new VaultError("A saved piece of this video is missing.", { code: "decrypt" });
+        }
+        let newId;
+        do {
+          newId = await unusedFileId(get);
+        } while (files.some((file) => file.newId === newId) || references.includes(newId));
+        files.push({ oldId, newId, meta: meta || null });
+      }
+      const { key, fullWrap } = await createFilmKey(vaultKey);
+      key.fill(0);
+      journal = { version: 1, projectId: project.id, references, files, filmKey: fullWrap };
+      await saveMigrationJournal(journalKey, vaultKey, journal, get, set);
+    }
+
+    if (journal.version !== 1 || !Array.isArray(journal.references) || !Array.isArray(journal.files)) {
+      throw new Error("Invalid migration journal.");
+    }
+    const index = current.findIndex((item) => item.id === journal.projectId);
+    if (index < 0) throw new Error("Migration film is missing.");
+    const project = current[index];
+    const replacements = new Map(journal.files.map((file) => [file.oldId, file.newId]));
+    const expected = journal.references.map((id) => replacements.get(id) || id);
+    const references = filmReferences(project);
+    const switched = JSON.stringify(project.filmKey) === JSON.stringify(journal.filmKey)
+      && sameReferences(references, expected);
+    if (!switched) {
+      if (project.filmKey || !sameReferences(references, journal.references)) {
+        throw new Error("Migration film changed while migration was in progress.");
+      }
+      const key = await openFilmKey(vaultKey, journal.filmKey);
+      try {
+        for (const file of journal.files) await copyMigrationFile(file, vaultKey, key, get, set);
+      } finally {
+        key.fill(0);
+      }
+      const next = current.slice();
+      next[index] = rewriteFilmReferences(project, replacements, journal.filmKey);
+      await saveLibrary(next);
+      current = next;
+    }
+
+    const referenced = new Set(current.flatMap(filmReferences).filter(Boolean));
+    for (const file of journal.files) {
+      if (referenced.has(file.oldId)) continue;
+      const source = `file:${file.oldId}`;
+      if (file.meta) {
+        for (let i = 0; i < file.meta.chunks; i++) await deleteMigrationKey(`${source}:${i}`, get, del);
+        await deleteMigrationKey(`${source}:meta`, get, del);
+      }
+      await deleteMigrationKey(source, get, del);
+    }
+    await deleteMigrationKey(journalKey, get, del);
+    journal = null;
+  }
+}
+
 export function formatWait(seconds) {
   const whole = Math.max(0, Math.ceil(seconds));
   if (whole < 60) return `${whole} second${whole === 1 ? "" : "s"}`;
