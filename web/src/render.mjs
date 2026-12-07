@@ -5,7 +5,7 @@
  * scaled up, with titles drawn at the full size.
  */
 import { encodeCanvasFilm } from "./encode.mjs";
-import { FPS, GRADES, layersAt, letterboxRect, outputSize, workSize } from "./filmmath.mjs";
+import { ENHANCE_RATE, FPS, GRADES, layersAt, letterboxRect, outputSize, workSize } from "./filmmath.mjs";
 import { mixFilmAudio } from "./audio.mjs";
 import { applyGradeAndCorrection } from "./color.mjs";
 import { interpolateRgba } from "./interp.mjs";
@@ -146,8 +146,25 @@ function rgbToCanvas(rgb, width, height) {
 }
 
 async function enhanceSource(media, sourceTime, project, tools) {
-  const key = `${media.id}|${Math.round(sourceTime * 8) / 8}`;
+  // One model picture per 1/8 s of source; the 24 fps frames around it reuse it.
+  const slot = Math.round(sourceTime * ENHANCE_RATE) / ENHANCE_RATE;
+  const key = `${media.id}|${slot}`;
   if (tools.cache.has(key)) return tools.cache.get(key);
+  const storeKey = `${media.fileId || media.id}|${project.denoise || 0}|${slot}`;
+  if (tools.store) {
+    try {
+      const saved = await tools.store.get(storeKey);
+      if (saved) {
+        const bitmap = await createImageBitmap(saved);
+        tools.cache.set(key, bitmap);
+        if (tools.cache.size > 8) tools.cache.delete(tools.cache.keys().next().value);
+        tools.resumedFrames += 1;
+        return bitmap;
+      }
+    } catch {
+      /* recompute */
+    }
+  }
   const size = neuralInputSize(media.width, media.height, NEURAL_LONG);
   const small = tools.small;
   small.width = size.width;
@@ -174,6 +191,14 @@ async function enhanceSource(media, sourceTime, project, tools) {
     onTile: () => tools.onTile && tools.onTile(),
   });
   const picture = rgbToCanvas(up.rgb, up.width, up.height);
+  if (tools.store) {
+    try {
+      const blob = await new Promise((resolve) => picture.toBlob(resolve, "image/jpeg", 0.92));
+      if (blob) await tools.store.put(storeKey, blob);
+    } catch {
+      /* no room to checkpoint: the render still finishes */
+    }
+  }
   tools.cache.set(key, picture);
   if (tools.cache.size > 8) {
     const oldest = tools.cache.keys().next().value;
@@ -442,10 +467,12 @@ export async function renderFilm(project, timeline, options = {}) {
     prevShift: { dx: 0, dy: 0 },
     grain: grainTile(),
     enhancedFrames: 0,
+    resumedFrames: 0,
     enhanceMs: 0,
     backend: "none",
     enhancing: false,
     onTile: options.onTile,
+    store: options.enhanceStore || null,
   };
   const notes = [];
   if (project.enhance) {
@@ -507,6 +534,14 @@ export async function renderFilm(project, timeline, options = {}) {
     }
   }
   if (project.smooth) notes.push("Smooth motion is on. It blends nearby frames on a small picture, so fast motion can ghost.");
+  const loopStarted = performance.now();
+  const eta = (index) => {
+    if (index < 6) return "";
+    const each = (performance.now() - loopStarted) / index;
+    const left = (frameCount - index) * each;
+    if (left < 60000) return ` · about ${Math.max(1, Math.round(left / 1000))} s left`;
+    return ` · about ${Math.round(left / 60000)} min left`;
+  };
   try {
     const encoded = await encodeCanvasFilm({
       canvas: output,
@@ -522,14 +557,15 @@ export async function renderFilm(project, timeline, options = {}) {
           options.onProgress({
             frame: index + 1,
             total: frameCount,
-            label: project.enhance
+            label: (project.enhance
               ? `Building frame ${index + 1} of ${frameCount}`
-              : `Coloring frame ${index + 1} of ${frameCount}`,
+              : `Coloring frame ${index + 1} of ${frameCount}`) + eta(index),
           });
         }
         await compose(output, work, layers, mediaById, project, tools, index, time);
       },
     });
+    if (tools.resumedFrames) notes.push(`Picked up where the last render stopped: ${tools.resumedFrames} enhanced pictures were reused.`);
     if (encoded.audio === "music-skipped" && project.music) notes.push("Music could not be attached in this browser.");
     if (encoded.audio === "aac" || encoded.audio === "opus") notes.push("Music is mixed into the film.");
     const ms = performance.now() - started;
@@ -539,6 +575,7 @@ export async function renderFilm(project, timeline, options = {}) {
       ms,
       backend: tools.backend,
       enhancedFrames: tools.enhancedFrames,
+      resumedFrames: tools.resumedFrames,
       enhanceMs: Math.round(tools.enhanceMs),
       notes,
       workWidth: geometry.workWidth,

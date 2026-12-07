@@ -57,11 +57,18 @@ export function neuralInputSize(srcW, srcH, longSide) {
   return { width: w, height: h };
 }
 
+/** Several WASM threads when SharedArrayBuffer is allowed (the Android app sends COOP/COEP). */
+export function wasmThreads() {
+  if (typeof globalThis.crossOriginIsolated === "undefined" || !globalThis.crossOriginIsolated) return 1;
+  const cores = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2;
+  return Math.max(1, Math.min(4, cores - 1));
+}
+
 export async function openEnhancer(ort, modelUrl) {
   if (!ort) throw new Error("The enhance engine did not load.");
   const wasmPaths = new URL("ort/", document.baseURI).href;
   ort.env.wasm.wasmPaths = wasmPaths;
-  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.numThreads = wasmThreads();
   ort.env.wasm.proxy = false;
   const notes = [];
   if (typeof navigator !== "undefined" && navigator.gpu) {

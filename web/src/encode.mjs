@@ -1,5 +1,85 @@
 /** Mux canvas frames and optional music into an MP4. H.264, not AV1. */
-import { Muxer, ArrayBufferTarget } from "mp4-muxer";
+import { Muxer, ArrayBufferTarget, StreamTarget } from "mp4-muxer";
+
+/**
+ * Where the MP4 goes. On disk (origin-private file system) when available, so memory does not
+ * grow with film length; the in-memory target is the fallback for browsers without it.
+ */
+async function openSink() {
+  try {
+    if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) throw new Error("no opfs");
+    const root = await navigator.storage.getDirectory();
+    const name = `render-${Date.now()}-${Math.random().toString(36).slice(2)}.mp4`;
+    const handle = await root.getFileHandle(name, { create: true });
+    const writable = await handle.createWritable();
+    let pending = Promise.resolve();
+    let writeError = null;
+    const target = new StreamTarget({
+      onData: (data, position) => {
+        const copy = data.slice();
+        pending = pending.then(() => writable.write({ type: "write", position, data: copy })).catch((err) => {
+          writeError = writeError || err;
+        });
+      },
+      chunked: true,
+      chunkSize: 4 * 1024 * 1024,
+    });
+    return {
+      target,
+      fastStart: false,
+      streamed: true,
+      check() {
+        if (writeError) throw writeError;
+      },
+      async finish() {
+        await pending;
+        if (writeError) throw writeError;
+        await writable.close();
+        const file = await handle.getFile();
+        return new Blob([file], { type: "video/mp4" });
+      },
+      async discard() {
+        try {
+          await pending;
+          await writable.abort?.();
+        } catch {
+          /* already closed */
+        }
+        try {
+          await root.removeEntry(name);
+        } catch {
+          /* gone */
+        }
+      },
+      name,
+    };
+  } catch {
+    const target = new ArrayBufferTarget();
+    return {
+      target,
+      fastStart: "in-memory",
+      streamed: false,
+      check() {},
+      async finish() {
+        return new Blob([target.buffer], { type: "video/mp4" });
+      },
+      async discard() {},
+      name: null,
+    };
+  }
+}
+
+/** Remove leftover streamed renders (after the vault copy is saved, or from a stopped render). */
+export async function sweepRenders(keep = null) {
+  try {
+    const root = await navigator.storage.getDirectory();
+    for await (const [name] of root.entries()) {
+      if (name.startsWith("render-") && name !== keep) await root.removeEntry(name).catch(() => {});
+    }
+  } catch {
+    /* no opfs */
+  }
+}
 
 function videoCodecs(width, height) {
   const codecs = [];
@@ -109,9 +189,9 @@ export async function encodeCanvasFilm({ canvas, fps, bitrate, frameCount, audio
       }
     }
   }
-  const target = new ArrayBufferTarget();
+  const sink = await openSink();
   const muxer = new Muxer({
-    target,
+    target: sink.target,
     video: { codec: "avc", width, height, frameRate: fps },
     audio:
       audioChoice && renderedAudio
@@ -121,19 +201,21 @@ export async function encodeCanvasFilm({ canvas, fps, bitrate, frameCount, audio
             sampleRate: audioChoice.config.sampleRate,
           }
         : undefined,
-    fastStart: "in-memory",
+    fastStart: sink.fastStart,
     firstTimestampBehavior: "offset",
   });
   let videoError = null;
   let audioError = null;
-  const videoEncoder = new VideoEncoder({
+  let videoEncoder = null;
+  let audioEncoder = null;
+  try {
+  videoEncoder = new VideoEncoder({
     output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
     error: (err) => {
       videoError = err;
     },
   });
   videoEncoder.configure(videoConfig);
-  let audioEncoder = null;
   if (audioChoice && renderedAudio) {
     audioEncoder = new AudioEncoder({
       output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
@@ -149,6 +231,7 @@ export async function encodeCanvasFilm({ canvas, fps, bitrate, frameCount, audio
     if (signal?.aborted) throw new DOMException("cancelled", "AbortError");
     if (videoError) throw videoError;
     await draw(index);
+    sink.check();
     const frame = new VideoFrame(canvas, {
       timestamp: index * frameDuration,
       duration: frameDuration,
@@ -178,6 +261,16 @@ export async function encodeCanvasFilm({ canvas, fps, bitrate, frameCount, audio
     audioEncoder.close();
   }
   muxer.finalize();
-  const blob = new Blob([target.buffer], { type: "video/mp4" });
-  return { blob, audio: audioNote, width, height, frames: frameCount };
+  const blob = await sink.finish();
+  return { blob, audio: audioNote, width, height, frames: frameCount, streamed: sink.streamed, sinkName: sink.name };
+  } catch (err) {
+    try {
+      if (videoEncoder && videoEncoder.state !== "closed") videoEncoder.close();
+      if (audioEncoder && audioEncoder.state !== "closed") audioEncoder.close();
+    } catch {
+      /* closing */
+    }
+    await sink.discard();
+    throw err;
+  }
 }

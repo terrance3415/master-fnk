@@ -29,12 +29,37 @@ export const RESOLUTIONS = {
   },
 };
 
-/** Seconds of finished film a phone render will accept. Plain caps are longer; Enhance stays short. */
+/**
+ * Seconds of finished film a phone render will accept.
+ * Enhance used to stop at 8s (4s in 4K) because every enhanced second costs about 8 model
+ * frames (~4.6s each on one CPU thread), the whole MP4 was held in memory, and a screen that
+ * went to sleep killed the render. The MP4 now streams to disk, enhanced frames are saved
+ * (encrypted) so a stopped render resumes, the screen stays on, and the app build runs the
+ * model on several threads. 4K Enhance stays shorter because each 4K frame is ~4x the pixels.
+ */
 export const LIMITS = {
-  "720": { plain: 180, enhance: 8 },
-  "1080": { plain: 90, enhance: 8 },
-  "2160": { plain: 40, enhance: 4 },
+  "720": { plain: 180, enhance: 60 },
+  "1080": { plain: 90, enhance: 60 },
+  "2160": { plain: 40, enhance: 30 },
 };
+
+/** Enhanced pictures per film second; each is reused for the 24 fps frames around it. */
+export const ENHANCE_RATE = 8;
+
+/** Rough Enhance time (ms) for a plan, from the measured (or default) ms per model frame. */
+export function enhancePictures(plan) {
+  if (!plan || plan.error || !plan.enhance) return 0;
+  let pictures = 0;
+  for (const segment of plan.segments || []) {
+    if (Math.max(segment.width || 0, segment.height || 0) >= 1280) continue;
+    pictures += segment.kind === "image" ? 1 : Math.ceil((segment.sourceUsed || 0) * ENHANCE_RATE);
+  }
+  return pictures;
+}
+
+export function enhanceEstimate(plan, msPerFrame = 4600) {
+  return enhancePictures(plan) * msPerFrame;
+}
 
 export const ASPECTS = {
   "16:9": {
