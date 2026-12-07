@@ -12,21 +12,26 @@ const importSource = section("async function rememberGalleryFile(", "\nfunction 
 const inspectSource = section("function inspectFile(", "\nasync function loadLibrary(");
 const handlerSource = section('  async "similar-import"()', '  async "share-locked"()');
 const galleryHandlerSource = section('  async "gallery-import"()', '  async "find-duplicates"()');
+const writeQueueSource = section("let vaultWrites = Promise.resolve();", "\nasync function persistNow()");
+const guardsSource = section('const limitedActions =', '\nfunction fileName(');
 const factory = new Function("env", `
   const { state, freeStorageBytes, spaceMessage, totalBytes, loadGalleryCache, stayAwake,
     knownPrints, paint, fetch, galleryUrl, File, fingerprint, filmKeyFor, encryptBytes,
     encryptBlobChunked, decryptBlobChunked, decryptToSink, decryptBytes, openFilmKey,
-    kvGet, kvSet, kvDel, deleteStored, serializeVaultWrite, libraryKey,
-    galleryKey, friendly, importBatches, blankDraft, similarFilms, hydrate, upsert, persist,
+    kvGet, kvSet, kvDel, deleteStored, libraryKey, persistNow,
+    galleryKey, friendly, importBatches, blankDraft, similarFilms, hydrate, upsert,
     document, URL, navigator } = env;
   let sessionGeneration = 0;
+  ${writeQueueSource}
   ${inspectSource}
   ${importSource}
+  const actions = env.actions;
+  ${guardsSource}
   return { rememberGalleryFile, importGalleryVideos, action: { ${handlerSource} }["similar-import"],
-    galleryAction: { ${galleryHandlerSource} }["gallery-import"] };
+    galleryAction: { ${galleryHandlerSource} }["gallery-import"], actions, persist };
 `);
 
-async function harness({ items, groups, selected, failure, duplicate = new Set(), missingAnchor = false, lowSpace = false, inspectFailure, failWriteSuffix, failPersistAfterCommit = false, failPersistBeforeCommit = false, failReload = false, partialCommit = false, largeAnchor = false, failAnchorChunk = false }) {
+async function harness({ items, groups, selected, failure, duplicate = new Set(), missingAnchor = false, lowSpace = false, inspectFailure, failWriteSuffix, failPersistAfterCommit = false, failPersistBeforeCommit = false, failReload = false, partialCommit = false, largeAnchor = false, failAnchorChunk = false, beforePersist }) {
   const vaultKey = crypto.getRandomValues(new Uint8Array(32));
   const store = new Map();
   const state = {
@@ -38,6 +43,7 @@ async function harness({ items, groups, selected, failure, duplicate = new Set()
   let peakUrls = 0;
   const urls = new Map();
   let persisted;
+  let actionWrites = 0;
   let reads = 0;
   const nativeSet = state.blobs.set.bind(state.blobs);
   state.blobs.set = (key, blob) => {
@@ -79,7 +85,6 @@ async function harness({ items, groups, selected, failure, duplicate = new Set()
       return created.key;
     },
     encryptBytes, decryptBytes, openFilmKey, encryptBlobChunked, decryptBlobChunked, decryptToSink,
-    serializeVaultWrite: async (task) => task(),
     libraryKey: () => "library",
     kvGet: async (key) => {
       if (key === "library") {
@@ -114,10 +119,18 @@ async function harness({ items, groups, selected, failure, duplicate = new Set()
     },
     blankDraft: () => ({ id: crypto.randomUUID(), clips: [], music: null, output: null }),
     upsert: (project) => state.library.unshift(structuredClone(project)),
-    persist: async () => {
+    persistNow: async () => {
+      if (state.migrationPaused) throw new Error("Writable full vault access is required.");
+      if (beforePersist) await beforePersist();
       if (failPersistBeforeCommit) throw new Error("persistence failure");
       persisted = structuredClone(partialCommit ? state.library.filter((p) => p.name === "Similar clips 1" || p.id.startsWith("owner-")) : state.library);
       if (failPersistAfterCommit) throw new Error("ambiguous persistence failure");
+    },
+    actions: {
+      "delete-project": () => { actionWrites++; },
+      "limited-code": () => { actionWrites++; },
+      "new-film": () => { actionWrites++; },
+      "lock": () => {},
     },
     friendly: (error) => error.message,
     navigator: { storage: { getDirectory: () => { throw new Error("unexpected OPFS access"); } } },
@@ -132,8 +145,8 @@ async function harness({ items, groups, selected, failure, duplicate = new Set()
       revokeObjectURL: (url) => { activeUrls--; urls.delete(url); },
     },
   };
-  const { action, galleryAction, rememberGalleryFile } = factory(env);
-  return { state, store, vaultKey, action, galleryAction, rememberGalleryFile, stats: () => ({ peak, peakUrls, activeUrls, reads, persisted }) };
+  const { action, galleryAction, rememberGalleryFile, actions, persist } = factory(env);
+  return { state, store, vaultKey, action, actions, persist, galleryAction, rememberGalleryFile, stats: () => ({ peak, peakUrls, activeUrls, reads, persisted, actionWrites }) };
 }
 
 const item = (id) => ({ id, key: `${id}:1`, modified: 1, name: `video-${id}.mp4` });
@@ -281,11 +294,62 @@ test("failed durable reload preserves all potentially committed files", async ()
   const film = h.stats().persisted.find((project) => project.name === "Similar clips");
   assert.equal(h.state.screen, "library");
   assert.match(h.state.error, /ambiguous persistence failure/);
+  assert.equal(h.state.migrationPaused, true);
+  assert.equal(h.state.galleryReloadRequired, true);
+  assert.match(h.state.error, /read-only/);
   assert.equal(h.state.library.length, 1, "do not show unverified in-memory imports");
   const key = await openFilmKey(h.vaultKey, film.filmKey);
   for (const clip of film.clips) assert.ok((await decryptBytes(key, h.store.get(clip.fileId))).length);
   assert.ok(h.store.has("anchor-1"));
   key.fill(0);
+});
+
+test("queued and forged writes are blocked when ambiguous save readback fails", async () => {
+  let releasePersist;
+  let started;
+  const entered = new Promise((resolve) => { started = resolve; });
+  const gate = new Promise((resolve) => { releasePersist = resolve; });
+  const items = [item(1), item(2)];
+  const h = await harness({
+    items, groups: [{ clip: anchor(1), matches: items }], selected: items.map((x) => x.key),
+    failPersistAfterCommit: true, failReload: true,
+    beforePersist: async () => { started(); await gate; },
+  });
+  const importing = h.action();
+  await entered;
+  const queuedPersist = h.persist().then(() => null, (err) => err);
+  const queuedDelete = h.actions["delete-project"]();
+  const queuedLimitedCode = h.actions["limited-code"]();
+  releasePersist();
+  await importing;
+  assert.match((await queuedPersist).message, /Writable full vault access/);
+  await queuedDelete;
+  await queuedLimitedCode;
+  h.actions["new-film"]();
+  h.actions["delete-project"]();
+  assert.equal(h.stats().actionWrites, 0);
+  assert.equal(h.state.migrationPaused, true);
+  const film = h.stats().persisted.find((project) => project.name === "Similar clips");
+  assert.ok(film);
+  const key = await openFilmKey(h.vaultKey, film.filmKey);
+  for (const clip of film.clips) assert.ok((await decryptBytes(key, h.store.get(clip.fileId))).length);
+  key.fill(0);
+
+  const realPersistNow = new Function("state", `
+    ${section("async function persistNow()", "\nasync function limitedRecord(")}
+    return persistNow;
+  `)(h.state);
+  await assert.rejects(() => realPersistNow(), /Writable full vault access/);
+  h.state.previewUrls = [];
+  const clearSession = new Function("state", "URL", `
+    let sessionGeneration = 0;
+    ${section("function clearSession()", "\nfunction readPasswords(")}
+    return clearSession;
+  `)(h.state, { revokeObjectURL() {} });
+  clearSession();
+  assert.equal(h.state.galleryReloadRequired, false);
+  assert.equal(h.state.vaultKey, null);
+  await assert.rejects(() => realPersistNow(), /Writable full vault access/);
 });
 
 test("durable references protect committed files while unreferenced copies are removed", async () => {

@@ -127,6 +127,7 @@ const state = {
   abort: null,
   notice: "",
   migrationPaused: false,
+  galleryReloadRequired: false,
   recoveryPasswordUnsaved: false,
   gallery: null,
   galleryFrom: "library",
@@ -371,7 +372,7 @@ const screens = {
       </div>
       <div class="vault-open-art" role="img" aria-label="Storm vault artwork"></div>
       ${installCard()}
-      ${state.migrationPaused ? `<p class="error" role="alert">Film migration is paused because a storage write failed, possibly due to low space. Your films are read-only to protect them. Free space or fix storage, then lock and unlock with your full password or recovery phrase to resume.</p>` : ""}
+      ${state.migrationPaused ? `<p class="error" role="alert">${state.galleryReloadRequired ? "The import save could not be verified because the library could not be read. Films are read-only to protect them. Fix storage, then lock and unlock to reload the library." : "Film migration is paused because a storage write failed, possibly due to low space. Your films are read-only to protect them. Free space or fix storage, then lock and unlock with your full password or recovery phrase to resume."}</p>` : ""}
       ${state.recoveryPasswordUnsaved ? `<p class="error" role="alert">The new password could not be confirmed saved. After fixing storage, use your recovery phrase; your previous password may no longer work.</p>` : ""}
       ${!readOnly ? `<button type="button" class="btn ghost" data-action="limited-code">Set or change limited code</button>` : ""}
       ${!readOnly ? `
@@ -1245,14 +1246,17 @@ async function persistSimilarFilms(films, newFileIds) {
   const generation = sessionGeneration;
   const previousLibrary = state.library.slice();
   for (const film of films) upsert(film);
+  let failure;
+  let reloadFailed = false;
   try {
-    await persist();
-    return true;
-  } catch (error) {
-    let reloadFailed = false;
-    try {
-      // A reported failure may follow a successful commit; serialize readback and cleanup.
-      await serializeVaultWrite(async () => {
+    return await serializeVaultWrite(async () => {
+      try {
+        await persistNow();
+        return true;
+      } catch (error) {
+        failure = error;
+        try {
+        // A reported failure may follow a successful commit; read back before queued writes.
         const saved = await kvGet(libraryKey());
         if (!saved || !state.vaultKey) throw new Error("Could not reload the library.");
         const parsed = JSON.parse(new TextDecoder().decode(await decryptBytes(state.vaultKey, saved)));
@@ -1273,19 +1277,34 @@ async function persistSimilarFilms(films, newFileIds) {
           state.blobs.delete(fileId);
           try { await deleteStored(fileId); } catch { /* best effort */ }
         }
-      });
-    } catch {
-      reloadFailed = true;
-      if (generation === sessionGeneration) state.library = previousLibrary;
-    }
+        } catch {
+          reloadFailed = true;
+          if (generation === sessionGeneration) {
+            state.library = previousLibrary;
+            state.migrationPaused = true;
+            state.galleryReloadRequired = true;
+          }
+        }
+        return false;
+      }
+    });
+  } catch (error) {
+    failure = error;
+    reloadFailed = true;
     if (generation === sessionGeneration) {
-      state.error = friendly(error) + (reloadFailed ? " Could not verify the saved library. Lock and unlock to reload it." : "");
+      state.library = previousLibrary;
+      state.migrationPaused = true;
+      state.galleryReloadRequired = true;
+    }
+  } finally {
+    if (failure && generation === sessionGeneration) {
+      state.error = friendly(failure) + (reloadFailed ? " Could not verify the saved library. Films are read-only; fix storage, then lock and unlock to reload it." : "");
       state.notice = "";
       state.screen = "library";
       paint();
     }
-    return false;
   }
+  return false;
 }
 
 /**
@@ -1425,6 +1444,7 @@ function clearSession() {
   state.limitedKey = null;
   state.limited = false;
   state.migrationPaused = false;
+  state.galleryReloadRequired = false;
   state.recoveryPasswordUnsaved = false;
   state.slotId = null;
   for (const item of state.previewUrls) URL.revokeObjectURL(item.url);
@@ -2284,7 +2304,10 @@ for (const [name, action] of Object.entries(actions)) {
   actions[name] = function (...args) {
     if (state.limited && !limitedActions.has(name)) return;
     if (state.migrationPaused && !pausedActions.has(name)) return;
-    if (serializedActions.has(name)) return serializeVaultWrite(() => action.apply(this, args));
+    if (serializedActions.has(name)) return serializeVaultWrite(() => {
+      if (state.limited || state.migrationPaused) return;
+      return action.apply(this, args);
+    });
     return action.apply(this, args);
   };
 }
