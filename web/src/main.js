@@ -233,7 +233,7 @@ const screens = {
           </div>
         </article>`).join("")
       : `<p class="lede">No films yet.</p>`;
-    return `<header class="topbar"><h2>Your films · Vault open</h2><button type="button" class="icon" data-action="lock">Lock</button></header>
+    return `<header class="topbar"><h2>Your films · Vault open</h2><button type="button" class="btn" data-action="import-media">Import</button><button type="button" class="icon" data-action="lock">Lock</button></header>
       <section class="home-art home-${state.homeTheme}" aria-label="Master FNK home artwork"></section>
       <div class="home-themes" role="group" aria-label="Home artwork">
         ${["jean", "rogue", "storm"].map((theme) => `<button type="button" class="chip ${state.homeTheme === theme ? "on" : ""}" data-action="home-theme" data-theme="${theme}" aria-pressed="${state.homeTheme === theme}">${theme[0].toUpperCase() + theme.slice(1)}</button>`).join("")}
@@ -322,6 +322,7 @@ const screens = {
         <button type="button" class="icon" data-action="show-library">Back</button>
         <strong>master-fnk</strong>
         <span class="edit-mark">Edit</span>
+        <button type="button" class="export-pill" data-action="import-media">Import</button>
         <button type="button" class="export-pill" data-action="pick-studio" data-studio="export">Export</button>
       </header>
       <div class="stage">
@@ -329,8 +330,11 @@ const screens = {
         ${figure ? `<img class="stage-fig ${flying ? "flying" : ""}" data-flight="${flying ? mode : ""}" src="${figure}" alt="">` : ""}
       </div>
       <nav class="mode-nav" aria-label="Editor mode">
-        ${Object.entries(STUDIO).map(([id, item]) => {
-          return `<button type="button" class="mode-btn ${id} ${mode === id ? "on" : ""} ${mode === id && flying ? "flying" : ""}" data-action="pick-studio" data-studio="${id}"><i></i><span>${item.label}</span>${mode === id && figure ? `<img data-flight="${flying ? mode : ""}" src="${figure}" alt="">` : ""}</button>`;
+        ${Object.entries(STUDIO).flatMap(([id, item]) => {
+          const tab = `<button type="button" class="mode-btn ${id} ${mode === id ? "on" : ""} ${mode === id && flying ? "flying" : ""}" data-action="pick-studio" data-studio="${id}"><i></i><span>${item.label}</span>${mode === id && figure ? `<img data-flight="${flying ? mode : ""}" src="${figure}" alt="">` : ""}</button>`;
+          return id === "export"
+            ? [`<button type="button" class="mode-btn import" data-action="import-media"><i></i><span>Import</span></button>`, tab]
+            : [tab];
         }).join("")}
       </nav>
       <input id="media-input" class="hidden" type="file" accept="video/*,image/*" multiple>
@@ -736,6 +740,22 @@ const actions = {
     state.error = "";
     state.screen = "edit";
     paint();
+  },
+  "import-media"() {
+    if (state.screen !== "edit" || !state.draft) {
+      state.draft = blankDraft();
+      state.error = "";
+      state.screen = "edit";
+    } else if (state.draft.studioMode !== "video") {
+      state.transitionFrom = state.draft.studioMode || "video";
+      state.draft.studioMode = "video";
+      saveDraft();
+    }
+    paint();
+    const input = document.getElementById("media-input");
+    if (!input) return;
+    input.accept = "video/*,image/*";
+    input.click();
   },
   "pick-media"() {
     document.getElementById("media-input")?.click();
