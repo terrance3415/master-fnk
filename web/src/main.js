@@ -2,8 +2,8 @@ import { encryptBlobChunked, decryptBlobChunked, decryptToSink, freeStorageBytes
 import { detectChapters } from "./chapters.mjs";
 import { suggestCorrection } from "./color.mjs";
 import { detectBeats } from "./audio.mjs";
-import { encodeCanvasFilm } from "./encode.mjs";
-import { FPS, PRESETS, RESOLUTIONS, applyPreset, buildTimeline, insertClipAt, outputSize } from "./filmmath.mjs";
+import { encodeCanvasFilm, sweepRenders } from "./encode.mjs";
+import { FPS, PRESETS, RESOLUTIONS, applyPreset, buildTimeline, enhanceEstimate, insertClipAt, outputSize } from "./filmmath.mjs";
 import { FLIGHT_MS, LAND_AT_MS, flightSrc } from "./flight.mjs";
 import { encryptBytes as nencEncrypt } from "./nenc.mjs";
 import { renderFilm, sampleCorner } from "./render.mjs";
@@ -11,6 +11,20 @@ import { kvDel, kvGet, kvSet, wipeDb } from "./store.mjs";
 import { cuesFromScript, toSrt, toVtt } from "./subs.mjs";
 import { describeFrames } from "./tagger.mjs";
 import { TAGGER_ID, editTags, groupSimilar, matchesTags } from "./tags.mjs";
+import {
+  SIMILAR_THRESHOLD,
+  formatDuration,
+  galleryKey,
+  groupGalleryOnly,
+  importBatches,
+  importedKeys,
+  matchGallery,
+  scanQueue,
+  scannedGallery,
+  similarFilms,
+  totalBytes,
+} from "./gallery.mjs";
+import { clipRefs, deletionPlan, duplicateGroups, fingerprint, possibleDuplicates, refKey } from "./dupes.mjs";
 import {
   MIN_PASSWORD,
   PRODUCTION_SCRYPT,
@@ -73,6 +87,15 @@ const state = {
   installEvent: null,
   timer: 0,
   abort: null,
+  notice: "",
+  gallery: null,
+  galleryFrom: "library",
+  galleryCache: null,
+  scanning: null,
+  similar: null,
+  wake: null,
+  dupes: null,
+  checking: null,
 };
 
 function esc(value) {
@@ -89,6 +112,7 @@ function paint() {
   const flight = state.flight;
   const previousBg = state.transitionFrom && STUDIO[state.transitionFrom]?.bg;
   app.innerHTML = screens[state.screen] ? screens[state.screen]() : screens.working();
+  state.notice = "";
   state.flight = null;
   const previousMode = state.transitionFrom;
   state.transitionFrom = null;
@@ -217,6 +241,70 @@ const screens = {
         <button class="btn danger" type="submit">Erase everything</button>
       </form>`;
   },
+  gallery() {
+    const g = state.gallery;
+    const imported = importedKeys(state.library);
+    const chosen = g.items.filter((item) => g.selected.has(item.id)).length;
+    const head = `<header class="topbar"><button type="button" class="icon" data-action="gallery-back">Back</button><h2>Phone videos</h2></header>`;
+    if (g.status === "denied") {
+      return `${head}
+        <p class="lede">Master FNK needs permission to see the videos on this phone. They are only read here; nothing is uploaded.</p>
+        <button type="button" class="btn primary" data-action="gallery-allow">Allow video access</button>
+        <button type="button" class="btn ghost" data-action="gallery-settings">Open app settings</button>
+        <button type="button" class="btn ghost" data-action="gallery-picker">Pick with the system picker instead</button>`;
+    }
+    return `${head}
+      <p class="lede">${g.items.length} video${g.items.length === 1 ? "" : "s"} on this phone${g.status === "partial" ? " that you shared with Master FNK" : ""}.</p>
+      ${g.status === "partial" ? `<button type="button" class="btn ghost" data-action="gallery-allow">Choose more videos</button>` : ""}
+      ${state.error ? `<p class="error" role="alert">${esc(state.error)}</p>` : ""}
+      <div class="row gal-actions">
+        <button type="button" class="btn" data-action="gallery-select-all">${chosen && chosen === g.items.filter((item) => !imported.has(galleryKey(item))).length ? "Clear" : "Select all"}</button>
+        <button type="button" class="btn primary" data-action="gallery-import" data-gallery-count ${chosen ? "" : "disabled"}>Import selected (${chosen})</button>
+      </div>
+      <p class="note">Imported videos are copied into the locked vault, so each one takes about twice its size while it is copied. Up to 8 go in each film; more become extra “Imported” films.</p>
+      <button type="button" class="btn ghost" data-action="gallery-picker">Pick with the system picker instead</button>
+      <div class="gal-grid">${g.items.map((item) => galleryTile(item, g.selected.has(item.id), "gallery-pick", item.id, imported.has(galleryKey(item)))).join("") || `<p class="note">No videos found.</p>`}</div>`;
+  },
+  similar() {
+    const s = state.similar;
+    const count = s.groups.reduce((sum, group) => sum + group.matches.filter((item) => s.selected.has(item.key)).length, 0);
+    return `<header class="topbar"><button type="button" class="icon" data-action="similar-back">Back</button><h2>Similar on this phone</h2></header>
+      ${s.untagged ? `<p class="note">Nothing in the app is tagged yet, so these are phone videos that look alike. Tag videos on this phone first to match them against your films.</p>` : `<p class="lede">Phone videos that match clips in your films.</p>`}
+      ${state.error ? `<p class="error" role="alert">${esc(state.error)}</p>` : ""}
+      ${s.groups.map((group, index) => `<section class="card stack">
+          <strong>${group.clip ? `${esc(group.clip.name || "Clip")}${group.clip.projectName ? ` · ${esc(group.clip.projectName)}` : ""}` : `Phone group ${index + 1}`}</strong>
+          ${group.clip?.tags?.length ? `<span class="note">${esc(group.clip.tags.slice(0, 5).join(", "))}</span>` : ""}
+          <div class="gal-grid">${group.matches.map((item) => galleryTile(item, s.selected.has(item.key), "similar-pick", item.key, false)).join("")}</div>
+        </section>`).join("")}
+      <button type="button" class="btn primary" data-action="similar-import" data-similar-count>Import matches and make Similar clips (${count})</button>
+      <p class="note">Each film holds up to 8 clips. More become Similar clips 1, 2, and so on.</p>`;
+  },
+  dupes() {
+    const d = state.dupes;
+    const chosen = d.selected.size;
+    const mb = (bytes) => `${Math.max(0.1, bytes / (1024 * 1024)).toFixed(1)} MB`;
+    const when = (item) => (item.addedAt ? new Date(item.addedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "before 1.1.2");
+    const groupHtml = (group, index) => `<section class="card stack">
+        <strong>${group.kind === "exact" ? `Duplicate set ${index + 1}` : `Possible duplicates ${index + 1}`}</strong>
+        ${group.kind === "possible" ? `<span class="note">Same length and size, but the files are not identical. Nothing is selected.</span>` : ""}
+        ${group.items.map((item) => {
+          const key = refKey(item);
+          const keep = key === group.keep;
+          const thumb = d.thumbs.get(item.fileId);
+          return `<label class="dupe-row">
+            <input type="checkbox" data-dupe-pick="${esc(key)}" ${d.selected.has(key) ? "checked" : ""}>
+            ${thumb ? `<img src="${thumb}" alt="">` : `<span class="dupe-thumb"></span>`}
+            <span><b>${esc(item.projectName)}</b>${keep ? ` <em class="keep">Keep</em>` : ""}<br><span class="note">${esc(item.name || "clip")} · ${esc(when(item))} · ${mb(item.size)}</span></span>
+          </label>`;
+        }).join("")}
+      </section>`;
+    return `<header class="topbar"><button type="button" class="icon" data-action="dupes-back">Back</button><h2>Duplicates</h2></header>
+      ${state.error ? `<p class="error" role="alert">${esc(state.error)}</p>` : ""}
+      ${d.groups.length ? `<p class="lede">${d.exact} duplicate set${d.exact === 1 ? "" : "s"}${d.possible ? ` and ${d.possible} possible` : ""}. The oldest copy is kept.</p>` : `<p class="lede">No duplicates in your films.</p>`}
+      ${d.groups.map(groupHtml).join("")}
+      ${d.groups.length ? `<button type="button" class="btn danger" data-action="delete-dupes" data-dupe-count ${chosen ? "" : "disabled"}>Delete selected copies (${chosen})</button>
+      <p class="note">A copy is removed from its film. Its locked file is deleted only when no other film uses it.</p>` : ""}`;
+  },
   library() {
     const films = state.library.filter((project) => {
       const tags = (project.clips || []).flatMap((clip) => clip.tags || []);
@@ -242,7 +330,11 @@ const screens = {
       ${installCard()}
       <label>Find by tag<input id="tag-query" type="text" value="${esc(state.tagQuery || "")}" placeholder="beach night"></label>
       <button type="button" class="btn" data-action="apply-tag-filter">Filter</button>
-      <button type="button" class="btn ghost" data-action="group-similar">Group similar videos</button>
+      ${state.notice ? `<p class="note notice" role="status">${esc(state.notice)}</p>` : ""}
+      ${state.error ? `<p class="error" role="alert">${esc(state.error)}</p>` : ""}
+      <button type="button" class="btn ghost" data-action="group-similar">${state.scanning ? `Scanning phone videos ${state.scanning.done} of ${state.scanning.total}` : "Group similar videos"}</button>
+      <button type="button" class="btn ghost" data-action="find-duplicates">${state.checking ? `Checking ${state.checking.done} of ${state.checking.total}` : "Find duplicates"}</button>
+      ${nativeGallery() ? `<p class="note">Group similar also checks every video on this phone, here on the phone. Only the tags are saved, locked in the vault.</p>` : ""}
       <button type="button" class="btn" data-action="tag-library">${state.tagging ? "Tagging…" : "Tag videos on this phone"}</button>
       <p class="note">Tagging uses a vision model stored with the app. It stays on this phone. You can leave and come back; finished videos are skipped.</p>
       ${(state.people || []).map((person) => `<label>${esc(person.name)}<input data-person="${esc(person.id)}" type="text" value="${esc(person.name)}" maxlength="40"></label>`).join("")}
@@ -313,7 +405,7 @@ const screens = {
           <label class="check"><input type="checkbox" data-field="smooth" ${draft.smooth ? "checked" : ""}> Smooth low frame rates (slower)</label>
           <label class="check"><input type="checkbox" data-field="enhance" ${draft.enhance ? "checked" : ""}> Enhance small clips up to 720p</label>
           <label>Captions<textarea id="caption-script" rows="3">${esc((draft.cues || []).map((cue) => cue.text).join(" "))}</textarea></label>
-          <p class="note plan">${plan.error ? esc(plan.error) : `${plan.duration.toFixed(1)}s · ${plan.frameCount} frames · ${esc(RESOLUTIONS[draft.resolution].label)}${plan.message ? ` · ${esc(plan.message)}` : ""}`}</p>
+          <p class="note plan">${plan.error ? esc(plan.error) : `${plan.duration.toFixed(1)}s · ${plan.frameCount} frames · ${esc(RESOLUTIONS[draft.resolution].label)}${plan.message ? ` · ${esc(plan.message)}` : ""}${enhanceNote(plan)}`}</p>
           <button type="button" class="btn primary" data-action="create-film" ${plan.error || !draft.clips.length ? "disabled" : ""}>Create video</button>
         </section>`,
     }[mode];
@@ -340,6 +432,7 @@ const screens = {
       <input id="media-input" class="hidden" type="file" accept="video/*,image/*" multiple>
       <input id="music-input" class="hidden" type="file" accept="audio/*">
       ${state.error ? `<p class="error" role="alert">${esc(state.error)}</p>` : ""}
+      ${state.notice ? `<p class="note notice" role="status">${esc(state.notice)}</p>` : ""}
       ${panel}
     </div>`;
   },
@@ -362,7 +455,7 @@ const screens = {
           <div class="export-row captured">Captured</div>
         </div>
       </div>
-      <p class="note">Keep this screen open. A longer film, 1080p, or Enhance takes longer. 4K is the slowest.</p>
+      <p class="note">The screen stays on while this runs. Enhance builds about 8 sharp pictures per second of film, so a minute can take a while. If it stops, start it again: finished Enhance pictures are kept, locked, and reused.</p>
     </div>`;
   },
   done() {
@@ -514,6 +607,10 @@ function serializable(project) {
       facets: clip.facets || null,
       tagger: clip.tagger || "",
       chapters: clip.chapters || [],
+      sourceKey: clip.sourceKey || null,
+      fingerprint: clip.fingerprint || null,
+      size: clip.size || 0,
+      addedAt: clip.addedAt || 0,
     })),
     music: project.music
       ? { name: project.music.name, type: project.music.type, fileId: project.music.fileId }
@@ -602,10 +699,392 @@ async function deleteStored(fileId) {
   await kvDel(`file:${fileId}`);
 }
 
+// ---- Duplicates ----
+function knownPrints() {
+  const prints = new Set();
+  for (const project of state.library) for (const clip of project.clips || []) if (clip.fingerprint) prints.add(clip.fingerprint);
+  for (const clip of state.draft?.clips || []) if (clip.fingerprint) prints.add(clip.fingerprint);
+  return prints;
+}
+
+function thumbFor(blob, kind) {
+  const draw = (source, w, h) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 160;
+    canvas.height = 90;
+    const ctx = canvas.getContext("2d");
+    const scale = Math.max(160 / w, 90 / h);
+    ctx.drawImage(source, (160 - w * scale) / 2, (90 - h * scale) / 2, w * scale, h * scale);
+    return canvas.toDataURL("image/jpeg", 0.7);
+  };
+  if (kind === "image") return createImageBitmap(blob).then((bitmap) => draw(bitmap, bitmap.width, bitmap.height)).catch(() => null);
+  return withVideo(blob, async (video) => {
+    await seekVideo(video, Math.min(1, (video.duration || 1) * 0.2));
+    return draw(video, video.videoWidth || 160, video.videoHeight || 90);
+  });
+}
+
+// ---- Long renders: keep the screen on, checkpoint Enhance pictures, honest estimates ----
+const ENHANCE_MS_KEY = "fnk-enhance-ms";
+
+function enhanceMsPerPicture() {
+  const saved = Number(localStorage.getItem(ENHANCE_MS_KEY));
+  return Number.isFinite(saved) && saved > 50 ? saved : 4600;
+}
+
+function formatWaitShort(ms) {
+  if (ms < 90 * 1000) return `${Math.max(1, Math.round(ms / 1000))} s`;
+  if (ms < 90 * 60 * 1000) return `${Math.round(ms / 60000)} min`;
+  return `${(ms / 3600000).toFixed(1)} h`;
+}
+
+function enhanceNote(plan) {
+  const ms = enhanceEstimate(plan, enhanceMsPerPicture());
+  if (!ms) return "";
+  const measured = localStorage.getItem(ENHANCE_MS_KEY) ? "measured on this phone" : "first-run guess";
+  return ` · Enhance about ${formatWaitShort(ms)} (${measured})`;
+}
+
+async function stayAwake(on) {
+  try {
+    window.FnkAndroid?.keepAwake?.(Boolean(on));
+  } catch {
+    /* web build */
+  }
+  try {
+    if (on && !state.wake && navigator.wakeLock?.request) {
+      state.wake = await navigator.wakeLock.request("screen");
+      state.wake.addEventListener?.("release", () => {
+        state.wake = null;
+      });
+    } else if (!on && state.wake) {
+      await state.wake.release();
+      state.wake = null;
+    }
+  } catch {
+    state.wake = null;
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && (state.screen === "render" || state.scanning) && !state.wake) stayAwake(true);
+});
+
+/** Enhance pictures saved during a render, encrypted with the vault key, so a stopped render resumes. */
+function enhanceStore() {
+  const written = new Set();
+  const save = async () => {
+    const prior = (await kvGet("enh:index")) || [];
+    await kvSet("enh:index", [...new Set([...prior, ...written])]);
+  };
+  return {
+    async get(key) {
+      const saved = await kvGet(`enh:${key}`);
+      if (!saved || !state.vaultKey) return null;
+      return new Blob([await decryptBytes(state.vaultKey, saved)], { type: "image/jpeg" });
+    },
+    async put(key, blob) {
+      if (!state.vaultKey) return;
+      const enc = await encryptBytes(state.vaultKey, new Uint8Array(await blob.arrayBuffer()));
+      await kvSet(`enh:${key}`, { iv: enc.iv, ct: enc.ct });
+      written.add(key);
+      if (written.size % 10 === 1) await save();
+    },
+    save,
+  };
+}
+
+/** After a finished render: drop every saved Enhance picture (they are only for resuming). */
+async function clearEnhanceStore() {
+  const keys = (await kvGet("enh:index")) || [];
+  for (const key of keys) await kvDel(`enh:${key}`);
+  await kvDel("enh:index");
+}
+
+// ---- Phone gallery (Android app only; the web build keeps the system picker) ----
+function nativeGallery() {
+  return typeof window !== "undefined" && typeof window.FnkAndroid?.galleryList === "function";
+}
+
+function galleryUrl(id, part) {
+  return new URL(`gallery/${encodeURIComponent(id)}/${part}`, document.baseURI).href;
+}
+
+function galleryItems() {
+  try {
+    return JSON.parse(window.FnkAndroid.galleryList()) || [];
+  } catch {
+    return [];
+  }
+}
+
+/** Current access; asks when nothing is granted (or always when `force`, e.g. "Choose more videos"). */
+function galleryAccess(ask, force = false) {
+  const status = window.FnkAndroid.galleryStatus();
+  if (!ask || status === "full" || (status === "partial" && !force)) return Promise.resolve(status);
+  return new Promise((resolve) => {
+    window.__fnkGallery = (next) => {
+      window.__fnkGallery = null;
+      resolve(next);
+    };
+    window.FnkAndroid.galleryRequest();
+  });
+}
+
+function galleryTile(item, checked, attr, value, inVault) {
+  const date = new Date((Number(item.taken) || Number(item.modified) * 1000 || 0)).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+  return `<label class="gal-item ${inVault ? "in-vault" : ""}">
+      <input type="checkbox" data-${attr}="${esc(value)}" ${checked ? "checked" : ""} ${inVault ? "disabled" : ""}>
+      <img loading="lazy" src="${galleryUrl(item.id, "thumb")}" alt="">
+      <span>${formatDuration(item.duration)} · ${esc(date)}${inVault ? " · in vault" : ""}</span>
+    </label>`;
+}
+
+async function openGallery() {
+  state.galleryFrom = state.screen === "edit" && state.draft ? "edit" : "library";
+  state.error = "";
+  state.screen = "working";
+  state.working = "Looking for videos on this phone…";
+  paint();
+  const status = await galleryAccess(true);
+  state.gallery = { status, items: status === "denied" ? [] : galleryItems(), selected: new Set() };
+  state.screen = "gallery";
+  paint();
+}
+
+function cacheKey() {
+  return `gcache:${state.slotId || "main"}`;
+}
+
+/** Tags for gallery videos, keyed by MediaStore id + date modified, locked with the vault key. */
+async function loadGalleryCache() {
+  if (state.galleryCache) return state.galleryCache;
+  let cache = {};
+  const saved = await kvGet(cacheKey());
+  if (saved) {
+    try {
+      cache = JSON.parse(new TextDecoder().decode(await decryptBytes(state.vaultKey, saved))) || {};
+    } catch {
+      cache = {};
+    }
+  }
+  state.galleryCache = cache;
+  return cache;
+}
+
+async function saveGalleryCache() {
+  if (!state.vaultKey || !state.galleryCache) return;
+  const enc = await encryptBytes(state.vaultKey, new TextEncoder().encode(JSON.stringify(state.galleryCache)));
+  await kvSet(cacheKey(), { iv: enc.iv, ct: enc.ct });
+}
+
+/** Tag one gallery video in place (read through /gallery/<id>/video, no vault copy). */
+async function tagGalleryItem(item) {
+  const url = galleryUrl(item.id, "video");
+  const clip = {};
+  if ((Number(item.size) || 0) < 80 * 1024 * 1024) {
+    const response = await fetch(url);
+    if (!response.ok) return null;
+    await applyTags(clip, await response.blob());
+  } else {
+    const frames = await sampleFrames(url, 4);
+    if (!frames.length) return null;
+    const described = await describeFrames({ frames, audio: null, people: state.people });
+    Object.assign(clip, { tags: described.tags, embedding: described.embedding, facets: described.facets, tagger: described.tagger });
+    state.people = described.people;
+  }
+  return clip.embedding ? clip : null;
+}
+
+/** Resumable: already-cached videos are skipped, progress is saved every few videos. */
+async function scanGallery() {
+  const items = galleryItems();
+  const cache = await loadGalleryCache();
+  const queue = scanQueue(items, cache, TAGGER_ID, importedKeys(state.library));
+  state.galleryList = items;
+  if (!queue.length) return;
+  state.scanning = { done: 0, total: queue.length, started: performance.now() };
+  paint();
+  await stayAwake(true);
+  try {
+    for (const item of queue) {
+      if (!state.vaultKey) break;
+      try {
+        const clip = await tagGalleryItem(item);
+        if (clip) cache[galleryKey(item)] = { tagger: clip.tagger, embedding: clip.embedding, facets: clip.facets, tags: clip.tags || [] };
+        else {
+          console.warn("gallery scan: no tags for", item.id);
+          cache[galleryKey(item)] = { tagger: TAGGER_ID, embedding: null, facets: null, tags: [], failed: true };
+        }
+      } catch (error) {
+        console.warn("gallery scan skipped", item.id, error?.message || error); // unreadable video: skip
+      }
+      state.scanning.done += 1;
+      if (state.scanning.done % 5 === 0) await saveGalleryCache();
+      const node = document.querySelector("[data-action=group-similar]");
+      if (node) {
+        const each = (performance.now() - state.scanning.started) / state.scanning.done;
+        const left = Math.round(((state.scanning.total - state.scanning.done) * each) / 60000);
+        node.textContent = `Scanning phone videos ${state.scanning.done} of ${state.scanning.total}${left > 0 ? ` · about ${left} min left` : ""}`;
+      }
+    }
+    await saveGalleryCache();
+    if (state.vaultKey) await persist();
+  } finally {
+    state.scanning = null;
+    await stayAwake(false);
+  }
+}
+
+function showSimilar() {
+  const items = state.galleryList || galleryItems();
+  const imported = importedKeys(state.library);
+  const gallery = scannedGallery(items, state.galleryCache || {}, imported);
+  const appClips = [];
+  for (const project of state.library) {
+    for (const clip of project.clips || []) {
+      if (clip.kind === "video" && clip.embedding && clip.facets) appClips.push({ ...clip, projectId: project.id, projectName: project.name });
+    }
+  }
+  const untagged = appClips.length === 0;
+  const groups = untagged ? groupGalleryOnly(gallery, [], SIMILAR_THRESHOLD) : matchGallery(appClips, gallery, SIMILAR_THRESHOLD);
+  if (!groups.length) {
+    if (!untagged) return groupInApp();
+    state.error = `Checked ${gallery.length} phone video${gallery.length === 1 ? "" : "s"}, and none look alike yet. Videos only group when several details match, not just the room or the colors. Tag the videos in your films first to match phone videos against them.`;
+    paint();
+    return;
+  }
+  state.similar = { groups, untagged, selected: new Set(groups.flatMap((group) => group.matches.map((item) => item.key))) };
+  state.error = "";
+  state.screen = "similar";
+  paint();
+}
+
+/** The original in-app grouping, used on the web build or without gallery access. */
+async function groupInApp() {
+  const items = [];
+  for (const project of state.library) {
+    for (const clip of project.clips || []) {
+      if (clip.embedding) items.push({ ...clip, projectId: project.id, projectName: project.name });
+    }
+  }
+  const groups = groupSimilar(items, SIMILAR_THRESHOLD);
+  if (!groups.length) {
+    state.error = "No group yet. Videos only group when several details match, not just the room or the colors. Tag the library first.";
+    paint();
+    return;
+  }
+  const seen = new Set();
+  const clips = [];
+  for (const item of groups[0]) {
+    if (seen.has(item.fileId)) continue;
+    seen.add(item.fileId);
+    const { projectId, projectName, ...clip } = item;
+    clips.push({ ...clip });
+  }
+  const films = similarFilms(clips).map((film) => {
+    const draft = blankDraft();
+    draft.name = film.name;
+    draft.clips = film.clips;
+    upsert(draft);
+    return draft;
+  });
+  await persist();
+  state.draft = films[0];
+  try {
+    await hydrate(state.draft);
+  } catch {
+    /* clip actions will say which one is missing */
+  }
+  state.error = "";
+  if (films.length > 1) state.notice = `Made ${films.length} films, Similar clips 1 to ${films.length}, with up to 8 clips each.`;
+  state.screen = "edit";
+  paint();
+}
+
+/**
+ * Copy gallery videos into the vault as encrypted clips (with cached tags when known).
+ * Checks free space for the whole batch first; stops cleanly on the first failure.
+ */
+async function importGalleryVideos(items, keepInMemory) {
+  const clips = [];
+  if (!items.length) return { clips, error: "", skipped: 0 };
+  const free = await freeStorageBytes();
+  const space = spaceMessage(free, totalBytes(items));
+  if (space) return { skipped: 0, clips, error: space.replace("for that video", `for ${items.length === 1 ? "that video" : `those ${items.length} videos`}`) };
+  const cache = state.galleryCache || (state.vaultKey ? await loadGalleryCache() : {});
+  state.screen = "working";
+  await stayAwake(true);
+  let error = "";
+  let skipped = 0;
+  const prints = knownPrints();
+  for (const [index, item] of items.entries()) {
+    if (!state.vaultKey) break;
+    state.working = `Importing ${index + 1} of ${items.length}: ${item.name || "video"}… Keep this screen open.`;
+    paint();
+    try {
+      const response = await fetch(galleryUrl(item.id, "video"));
+      if (!response.ok) throw new Error(`Could not read ${item.name || "a video"} from the gallery.`);
+      const blob = await response.blob();
+      const file = new File([blob], item.name || "video.mp4", { type: item.mime || blob.type || "video/mp4" });
+      const meta = await inspectFile(file, "video");
+      const print = await fingerprint(file, meta.duration);
+      if (prints.has(print)) {
+        skipped += 1;
+        continue;
+      }
+      prints.add(print);
+      const fileId = await rememberFile(file);
+      if (!keepInMemory) state.blobs.delete(fileId);
+      const hit = cache[galleryKey(item)];
+      clips.push({
+        id: crypto.randomUUID(),
+        kind: "video",
+        name: file.name,
+        duration: meta.duration,
+        width: meta.width,
+        height: meta.height,
+        type: file.type,
+        fileId,
+        trimIn: 0,
+        trimOut: meta.duration,
+        tags: hit?.tags || [],
+        embedding: hit?.embedding || null,
+        facets: hit?.facets || null,
+        tagger: hit?.embedding ? hit.tagger : "",
+        chapters: [],
+        sourceKey: galleryKey(item),
+        fingerprint: print,
+        size: file.size,
+        addedAt: Date.now(),
+      });
+    } catch (err) {
+      error = `${friendly(err)} Imported ${clips.length} of ${items.length}.`;
+      break;
+    }
+  }
+  await stayAwake(false);
+  return { clips, error, skipped };
+}
+
+async function persistImportsAlone(clips) {
+  for (const batch of importBatches(clips)) {
+    const project = blankDraft();
+    project.name = batch.name;
+    project.clips = batch.items;
+    upsert(project);
+  }
+  await persist();
+}
+
 function blobFor(meta) {
   const blob = state.blobs.get(meta.fileId);
   if (!blob) throw new Error("A clip is missing from this phone.");
   return blob;
+}
+
+async function hydrateFile(fileId, type) {
+  await hydrate({ clips: [{ fileId, type }], music: null, output: null });
 }
 
 async function hydrate(project) {
@@ -707,6 +1186,7 @@ const actions = {
     state.slotId = null;
     state.blobs.clear();
     state.library = [];
+    state.galleryCache = null;
     state.people = [];
     state.draft = null;
     state.done = null;
@@ -742,6 +1222,10 @@ const actions = {
     paint();
   },
   "import-media"() {
+    if (nativeGallery()) {
+      openGallery();
+      return;
+    }
     if (state.screen !== "edit" || !state.draft) {
       state.draft = blankDraft();
       state.error = "";
@@ -844,7 +1328,14 @@ const actions = {
     const project = state.library.find((item) => item.id === button.dataset.id);
     if (!project) return;
     const ids = [...(project.clips || []).map((clip) => clip.fileId), project.music?.fileId, project.output?.fileId];
-    for (const fileId of ids.filter(Boolean)) {
+    const shared = new Set();
+    for (const other of state.library) {
+      if (other.id === project.id) continue;
+      for (const clip of other.clips || []) shared.add(clip.fileId);
+      if (other.music?.fileId) shared.add(other.music.fileId);
+      if (other.output?.fileId) shared.add(other.output.fileId);
+    }
+    for (const fileId of ids.filter((id) => id && !shared.has(id))) {
       state.blobs.delete(fileId);
       await deleteStored(fileId);
     }
@@ -875,9 +1366,13 @@ const actions = {
       clips: state.draft.clips.map((clip) => ({ ...clip, blob: blobFor(clip) })),
       music: state.draft.music ? { ...state.draft.music, blob: blobFor(state.draft.music) } : null,
     };
+    const store = enhanceStore();
+    await stayAwake(true);
+    await sweepRenders();
     try {
       const result = await renderFilm(project, plan, {
         signal: state.abort.signal,
+        enhanceStore: project.enhance ? store : null,
         onProgress(progress) {
           const label = document.querySelector("[data-progress-label]");
           const bar = document.querySelector("[data-progress-bar]");
@@ -899,7 +1394,13 @@ const actions = {
         const enc = await encryptBytes(state.vaultKey, bytes);
         await kvSet(`file:${fileId}`, { iv: enc.iv, ct: enc.ct });
       }
-      state.blobs.set(fileId, result.blob);
+      if (result.enhancedFrames > 0 && result.enhanceMs > 0) {
+        localStorage.setItem(ENHANCE_MS_KEY, String(Math.round(result.enhanceMs / result.enhancedFrames)));
+      }
+      if (project.enhance) await clearEnhanceStore();
+      // A streamed render lives in a temporary disk file that the next render sweeps; reopening
+      // the film later decrypts the vault copy instead.
+      if (!result.streamed) state.blobs.set(fileId, result.blob);
       state.draft.status = "ready";
       state.draft.output = {
         fileId,
@@ -924,13 +1425,18 @@ const actions = {
       state.screen = "done";
       paint();
     } catch (err) {
+      if (project.enhance) await store.save().catch(() => {});
       if (err?.name === "AbortError") {
-        state.error = "Stopped. Nothing new was saved.";
+        state.error = project.enhance
+          ? "Stopped. No film was saved, but the Enhance pictures made so far are kept and will be reused when you start again."
+          : "Stopped. Nothing new was saved.";
       } else {
         state.error = friendly(err);
       }
       state.screen = "edit";
       paint();
+    } finally {
+      await stayAwake(false);
     }
   },
   download() {
@@ -1039,9 +1545,10 @@ const actions = {
     paint();
     for (const item of queue) {
       try {
-        await hydrate(item.project);
+        await hydrateFile(item.clip.fileId, item.clip.type);
         const file = state.blobs.get(item.clip.fileId);
         if (file) await applyTags(item.clip, file);
+        if (!state.draft?.clips?.some((clip) => clip.fileId === item.clip.fileId)) state.blobs.delete(item.clip.fileId);
       } catch (err) {
         state.error = friendly(err);
       }
@@ -1054,30 +1561,267 @@ const actions = {
     paint();
   },
   async "group-similar"() {
-    const items = [];
-    for (const project of state.library) {
-      for (const clip of project.clips || []) {
-        if (clip.embedding) items.push({ ...clip, projectId: project.id, projectName: project.name });
-      }
-    }
-    const groups = groupSimilar(items, 0.9);
-    if (!groups.length) {
-      state.error = "No group yet. Videos only group when several details match, not just the room or the colors. Tag the library first.";
+    if (!nativeGallery()) return groupInApp();
+    if (state.scanning) {
+      state.notice = "Still scanning the phone. You can leave and come back.";
       paint();
       return;
     }
-    const draft = blankDraft();
-    draft.name = "Similar clips";
-    const seen = new Set();
-    for (const item of groups[0]) {
-      if (seen.has(item.fileId)) continue;
-      seen.add(item.fileId);
-      draft.clips.push({ ...item });
-    }
-    state.draft = draft;
     state.error = "";
+    const status = await galleryAccess(true);
+    if (status === "denied") {
+      state.notice = "Video access is off, so only videos already in the app were compared.";
+      return groupInApp();
+    }
+    await scanGallery();
+    if (!state.vaultKey) return;
+    if (state.screen !== "library") {
+      state.notice = "Phone scan finished. Tap Group similar videos to see the matches.";
+      return;
+    }
+    showSimilar();
+  },
+  async "gallery-back"() {
+    state.gallery = null;
+    state.error = "";
+    state.screen = state.galleryFrom === "edit" && state.draft ? "edit" : "library";
+    paint();
+  },
+  async "gallery-allow"() {
+    const status = await galleryAccess(true, true);
+    state.gallery = { status, items: status === "denied" ? [] : galleryItems(), selected: new Set() };
+    paint();
+  },
+  "gallery-settings"() {
+    window.FnkAndroid?.openAppSettings?.();
+  },
+  "gallery-select-all"() {
+    const g = state.gallery;
+    if (!g) return;
+    const imported = importedKeys(state.library);
+    const open = g.items.filter((item) => !imported.has(galleryKey(item)));
+    const all = open.length && open.every((item) => g.selected.has(item.id));
+    g.selected = all ? new Set() : new Set(open.map((item) => item.id));
+    paint();
+  },
+  "gallery-picker"() {
+    const keep = state.galleryFrom === "edit" && state.draft;
+    if (!keep) state.draft = blankDraft();
+    state.gallery = null;
+    state.error = "";
+    state.draft.studioMode = "video";
     state.screen = "edit";
-    await saveDraft();
+    paint();
+    const input = document.getElementById("media-input");
+    if (!input) return;
+    input.accept = "video/*,image/*";
+    input.click();
+  },
+  async "gallery-import"() {
+    const g = state.gallery;
+    if (!g) return;
+    const chosen = g.items.filter((item) => g.selected.has(item.id));
+    if (!chosen.length) return;
+    const into = state.galleryFrom === "edit" && state.draft ? state.draft : null;
+    const { clips, error, skipped } = await importGalleryVideos(chosen, Boolean(into));
+    let rest = clips;
+    if (into && clips.length) {
+      const room = Math.max(0, 8 - into.clips.length);
+      into.clips.push(...clips.slice(0, room));
+      rest = clips.slice(room);
+      for (const clip of rest) state.blobs.delete(clip.fileId);
+      upsert(into);
+    }
+    const batches = importBatches(rest);
+    for (const batch of batches) {
+      const project = blankDraft();
+      project.name = batch.name;
+      project.clips = batch.items;
+      upsert(project);
+    }
+    if (clips.length) await persist();
+    state.gallery = null;
+    state.error = error || "";
+    const where = [into && clips.length - rest.length ? "this film" : "", batches.length ? batches.map((batch) => `“${batch.name}”`).join(", ") : ""].filter(Boolean).join(" and ");
+    const dupes = skipped ? ` Skipped ${skipped} duplicate${skipped === 1 ? "" : "s"}.` : "";
+    state.notice = clips.length
+      ? `Imported ${clips.length} of ${chosen.length} video${chosen.length === 1 ? "" : "s"} into ${where}.${dupes} Tag videos on this phone to group them.`
+      : dupes.trim();
+    state.screen = into ? "edit" : "library";
+    paint();
+  },
+  async "find-duplicates"() {
+    if (state.checking) return;
+    state.error = "";
+    const refs = clipRefs(state.library);
+    const thumbs = new Map();
+    const missing = [...new Map(refs.filter((ref) => !ref.fingerprint || !ref.size).map((ref) => [ref.fileId, ref])).values()];
+    if (missing.length) {
+      state.checking = { done: 0, total: missing.length };
+      paint();
+      await stayAwake(true);
+      try {
+        for (const ref of missing) {
+          if (!state.vaultKey) return;
+          try {
+            const clip = state.library.find((p) => p.id === ref.projectId)?.clips.find((c) => c.id === ref.clipId);
+            await hydrateFile(ref.fileId, clip?.type);
+            const blob = state.blobs.get(ref.fileId);
+            if (blob) {
+              const print = await fingerprint(blob, ref.duration);
+              for (const project of state.library) {
+                for (const other of project.clips || []) {
+                  if (other.fileId !== ref.fileId) continue;
+                  other.fingerprint = print;
+                  other.size = blob.size;
+                }
+              }
+              const thumb = await thumbFor(blob, ref.kind);
+              if (thumb) thumbs.set(ref.fileId, thumb);
+              if (!state.draft?.clips?.some((c) => c.fileId === ref.fileId)) state.blobs.delete(ref.fileId);
+            }
+          } catch {
+            /* unreadable clip: leave it out */
+          }
+          state.checking.done += 1;
+          const node = document.querySelector("[data-action=find-duplicates]");
+          if (node) node.textContent = `Checking ${state.checking.done} of ${state.checking.total}`;
+          if (state.checking.done % 10 === 0) await persist();
+        }
+        await persist();
+      } finally {
+        state.checking = null;
+        await stayAwake(false);
+      }
+    }
+    const all = clipRefs(state.library);
+    const exact = duplicateGroups(all);
+    const possible = possibleDuplicates(all, exact);
+    const groups = [...exact, ...possible];
+    for (const group of groups) {
+      for (const item of group.items) {
+        if (thumbs.has(item.fileId)) continue;
+        try {
+          await hydrateFile(item.fileId, null);
+          const blob = state.blobs.get(item.fileId);
+          if (blob) thumbs.set(item.fileId, await thumbFor(blob, item.kind));
+          if (!state.draft?.clips?.some((c) => c.fileId === item.fileId)) state.blobs.delete(item.fileId);
+        } catch {
+          /* no picture */
+        }
+      }
+    }
+    state.dupes = { groups, exact: exact.length, possible: possible.length, thumbs, selected: new Set(groups.flatMap((group) => group.selected)) };
+    if (state.screen === "library") {
+      state.screen = "dupes";
+      paint();
+    } else {
+      state.notice = "Duplicate check finished. Tap Find duplicates to see it.";
+    }
+  },
+  "dupes-back"() {
+    state.dupes = null;
+    state.error = "";
+    state.screen = "library";
+    paint();
+  },
+  async "delete-dupes"() {
+    const d = state.dupes;
+    if (!d || !d.selected.size) return;
+    const plan = deletionPlan(state.library, d.groups, [...d.selected]);
+    if (plan.error) {
+      state.error = plan.error;
+      paint();
+      return;
+    }
+    const count = d.selected.size;
+    const mb = (plan.bytes / (1024 * 1024)).toFixed(1);
+    const ok = window.confirm(`Delete ${count} selected cop${count === 1 ? "y" : "ies"}? They are removed from their films${plan.freeFiles.length ? ` and about ${mb} MB is freed` : ""}. This cannot be undone.`);
+    if (!ok) return;
+    for (const project of state.library) {
+      const gone = plan.removals.get(project.id);
+      if (!gone) continue;
+      project.clips = (project.clips || []).filter((clip) => !gone.has(clip.id));
+      if (state.draft?.id === project.id) state.draft.clips = state.draft.clips.filter((clip) => !gone.has(clip.id));
+    }
+    for (const fileId of plan.freeFiles) {
+      state.blobs.delete(fileId);
+      await deleteStored(fileId);
+    }
+    await persist();
+    state.dupes = null;
+    state.error = "";
+    state.notice = `Deleted ${count} cop${count === 1 ? "y" : "ies"}${plan.freeFiles.length ? ` and freed about ${mb} MB` : ""}.`;
+    state.screen = "library";
+    paint();
+  },
+  "similar-back"() {
+    state.similar = null;
+    state.error = "";
+    state.screen = "library";
+    paint();
+  },
+  async "similar-import"() {
+    const s = state.similar;
+    if (!s) return;
+    const chosen = [];
+    const seen = new Set();
+    for (const group of s.groups) {
+      for (const item of group.matches) {
+        if (s.selected.has(item.key) && !seen.has(item.key)) {
+          seen.add(item.key);
+          chosen.push(item);
+        }
+      }
+    }
+    const { clips, error, skipped } = await importGalleryVideos(chosen, false);
+    const byKey = new Map(clips.map((clip) => [clip.sourceKey, clip]));
+    const ordered = [];
+    const used = new Set();
+    for (const group of s.groups) {
+      if (group.clip && !used.has(group.clip.fileId)) {
+        used.add(group.clip.fileId);
+        const { projectId, projectName, ...clip } = group.clip;
+        ordered.push({ ...clip });
+      }
+      for (const item of group.matches) {
+        const clip = byKey.get(item.key);
+        if (clip && !used.has(clip.fileId)) {
+          used.add(clip.fileId);
+          ordered.push(clip);
+        }
+      }
+    }
+    state.similar = null;
+    if (ordered.length < 2) {
+      if (clips.length) await persistImportsAlone(clips);
+      state.error = error || "Pick at least one match to make a Similar clips film.";
+      state.screen = "library";
+      paint();
+      return;
+    }
+    const films = similarFilms(ordered).map((film) => {
+      const draft = blankDraft();
+      draft.name = film.name;
+      draft.clips = film.clips;
+      upsert(draft);
+      return draft;
+    });
+    await persist();
+    state.draft = films[0];
+    state.screen = "working";
+    state.working = "Opening Similar clips…";
+    paint();
+    try {
+      await hydrate(state.draft);
+    } catch (err) {
+      state.error = friendly(err);
+    }
+    state.error = error || state.error || "";
+    state.notice = films.length > 1
+      ? `Made ${films.length} films, Similar clips 1 to ${films.length}, with up to 8 clips each. The others are in Your films.`
+      : `Imported ${clips.length} matching video${clips.length === 1 ? "" : "s"}.${skipped ? ` Skipped ${skipped} duplicate${skipped === 1 ? "" : "s"}.` : ""}`;
+    state.screen = "edit";
     paint();
   },
   async "share-locked"() {
@@ -1214,6 +1958,7 @@ app.addEventListener("submit", async (event) => {
     state.slotId = state.pending.slotId || null;
     state.pending = null;
     state.library = [];
+    state.galleryCache = null;
     await persist();
     state.screen = "library";
     paint();
@@ -1278,6 +2023,7 @@ app.addEventListener("submit", async (event) => {
     await wipeDb();
     state.record = null;
     state.library = [];
+    state.galleryCache = null;
     state.screen = "setup";
     paint();
   }
@@ -1326,6 +2072,36 @@ app.addEventListener("play", (event) => {
 }, true);
 
 app.addEventListener("change", async (event) => {
+  const pick = event.target?.dataset;
+  if (pick?.galleryPick != null && state.gallery) {
+    const id = Number(pick.galleryPick);
+    if (event.target.checked) state.gallery.selected.add(id);
+    else state.gallery.selected.delete(id);
+    const button = document.querySelector("[data-gallery-count]");
+    if (button) {
+      button.textContent = `Import selected (${state.gallery.selected.size})`;
+      button.disabled = state.gallery.selected.size === 0;
+    }
+    return;
+  }
+  if (pick?.dupePick != null && state.dupes) {
+    if (event.target.checked) state.dupes.selected.add(pick.dupePick);
+    else state.dupes.selected.delete(pick.dupePick);
+    const button = document.querySelector("[data-dupe-count]");
+    if (button) {
+      button.textContent = `Delete selected copies (${state.dupes.selected.size})`;
+      button.disabled = state.dupes.selected.size === 0;
+    }
+    return;
+  }
+  if (pick?.similarPick != null && state.similar) {
+    if (event.target.checked) state.similar.selected.add(pick.similarPick);
+    else state.similar.selected.delete(pick.similarPick);
+    const count = state.similar.groups.reduce((sum, group) => sum + group.matches.filter((item) => state.similar.selected.has(item.key)).length, 0);
+    const button = document.querySelector("[data-similar-count]");
+    if (button) button.textContent = `Import matches and make Similar clips (${count})`;
+    return;
+  }
   if (event.target?.dataset?.person) {
     await persist();
   }
@@ -1347,6 +2123,8 @@ app.addEventListener("change", async (event) => {
     state.screen = "working";
     state.working = "Saving the clip on this phone…";
     paint();
+    const prints = knownPrints();
+    let skipped = 0;
     try {
       for (const file of event.target.files || []) {
         if (state.draft.clips.length >= 8) {
@@ -1359,8 +2137,17 @@ app.addEventListener("change", async (event) => {
           continue;
         }
         const meta = await inspectFile(file, kind);
+        const print = await fingerprint(file, meta.duration);
+        if (prints.has(print)) {
+          skipped += 1;
+          continue;
+        }
+        prints.add(print);
         const fileId = await rememberFile(file);
         const clip = {
+          fingerprint: print,
+          size: file.size,
+          addedAt: Date.now(),
           id: crypto.randomUUID(),
           kind,
           name: file.name,
@@ -1384,6 +2171,7 @@ app.addEventListener("change", async (event) => {
         state.draft.clips.push(clip);
       }
       await saveDraft();
+      if (skipped) state.notice = `Skipped ${skipped} duplicate${skipped === 1 ? "" : "s"} already in your films.`;
       state.screen = "edit";
       paint();
     } catch (err) {
@@ -1472,6 +2260,7 @@ async function loadLibrary() {
   }
   if (!saved) {
     state.library = [];
+    state.galleryCache = null;
     state.people = [];
     return;
   }
@@ -1529,7 +2318,8 @@ function frameFromVideo(video, width, height) {
 
 function withVideo(file, run) {
   return new Promise((resolve) => {
-    const url = URL.createObjectURL(file);
+    const own = typeof file !== "string";
+    const url = own ? URL.createObjectURL(file) : file;
     const video = document.createElement("video");
     video.muted = true;
     video.preload = "auto";
@@ -1539,11 +2329,11 @@ function withVideo(file, run) {
       } catch {
         resolve(null);
       } finally {
-        URL.revokeObjectURL(url);
+        if (own) URL.revokeObjectURL(url);
       }
     };
     video.onerror = () => {
-      URL.revokeObjectURL(url);
+      if (own) URL.revokeObjectURL(url);
       resolve(null);
     };
     video.src = url;
