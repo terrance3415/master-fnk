@@ -61,14 +61,14 @@ test("looks and a multi-clip timeline with slow motion and trimming", () => {
   assert.ok(Math.abs(slow.duration - 4) < 0.001);
   assert.equal(slow.segments[0].sourceUsed, 2);
 
-  const long = buildTimeline([{ ...video, duration: 30, id: "long" }], {
+  const long = buildTimeline([{ ...video, duration: 90, id: "long" }], {
     slowMo: 1,
     resolution: "720",
     enhance: true,
   });
   assert.ok(long.error);
   assert.equal(long.segments.length, 0);
-  const kept = buildTimeline([{ ...video, duration: 30, id: "long", trimIn: 1, trimOut: 5 }], {
+  const kept = buildTimeline([{ ...video, duration: 90, id: "long", trimIn: 1, trimOut: 5 }], {
     slowMo: 1,
     resolution: "720",
     enhance: true,
@@ -76,4 +76,22 @@ test("looks and a multi-clip timeline with slow motion and trimming", () => {
   assert.equal(kept.error, undefined);
   assert.ok(Math.abs(kept.duration - 4) < 0.05);
   assert.ok(!String(kept.message).includes("opening"));
+});
+
+test("Enhance allows a full minute at 720p and 1080p and estimates the work", async () => {
+  const { LIMITS, ENHANCE_RATE, enhancePictures, enhanceEstimate } = await import("../web/src/filmmath.mjs");
+  assert.ok(LIMITS["720"].enhance >= 60);
+  assert.ok(LIMITS["1080"].enhance >= 60);
+  assert.ok(LIMITS["2160"].enhance >= 20 && LIMITS["2160"].enhance <= LIMITS["2160"].plain);
+  const small = { id: "s", kind: "video", duration: 60, width: 640, height: 360 };
+  const minute = buildTimeline([small], { slowMo: 1, resolution: "1080", enhance: true });
+  assert.equal(minute.error, undefined);
+  assert.ok(Math.abs(minute.duration - 60) < 0.05);
+  assert.equal(enhancePictures(minute), 60 * ENHANCE_RATE);
+  assert.equal(enhanceEstimate(minute, 1000), 60 * ENHANCE_RATE * 1000);
+  const big = buildTimeline([{ ...small, width: 1920, height: 1080 }], { slowMo: 1, resolution: "720", enhance: true });
+  assert.equal(enhancePictures(big), 0, "large clips are not sent through the model");
+  const slow = buildTimeline([{ ...small, duration: 20 }], { slowMo: 2, resolution: "720", enhance: true });
+  assert.equal(enhancePictures(slow), 20 * ENHANCE_RATE, "slow motion reuses the same source pictures");
+  assert.ok(buildTimeline([{ ...small, duration: 61 }], { slowMo: 1, resolution: "720", enhance: true }).error);
 });

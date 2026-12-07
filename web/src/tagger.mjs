@@ -1,6 +1,7 @@
 /** Lazy MobileCLIP + YAMNet sessions. Frames stay on this phone. */
 import { estimateShift, grayscale } from "./process.mjs";
 import { cosine, describeEmbeddings } from "./tags.mjs";
+import { wasmThreads } from "./upscale.mjs";
 
 const IMAGE = 256;
 let promptsPromise = null;
@@ -22,7 +23,7 @@ async function session(url) {
   const ort = globalThis.ort;
   if (!ort) throw new Error("The on-device model engine did not load.");
   ort.env.wasm.wasmPaths = new URL("ort/", document.baseURI).href;
-  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.numThreads = wasmThreads();
   ort.env.wasm.proxy = false;
   const providers = [];
   if (typeof navigator !== "undefined" && navigator.gpu) {

@@ -190,3 +190,14 @@ textarea { min-height: 72px; border-radius: 12px; border: 1px solid var(--line);
 .check { flex-direction: row; align-items: center; gap: 10px; color: var(--ink); min-height: 44px; }
 .hidden { display: none; }
 .install { border-color: rgba(200, 79, 122, 0.4); }
+.gal-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px; }
+.gal-item { position: relative; display: flex; flex-direction: column; gap: 4px; margin: 0; color: var(--muted); font-size: 0.78rem; }
+.gal-item img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 10px; background: #1b1422; }
+.gal-item input { position: absolute; top: 6px; left: 6px; width: 22px; height: 22px; accent-color: #c84f7a; }
+.gal-item.in-vault { opacity: 0.5; }
+.gal-actions { margin: 8px 0; }
+.notice { color: #5ac484; }
+.dupe-row { display: flex; flex-direction: row; align-items: center; gap: 10px; margin: 0; }
+.dupe-row img, .dupe-thumb { width: 96px; height: 54px; object-fit: cover; border-radius: 8px; background: #1b1422; flex: none; }
+.dupe-row input { width: 22px; height: 22px; accent-color: #c84f7a; flex: none; }
+.keep { color: #5ac484; font-style: normal; font-weight: 700; }
