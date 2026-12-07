@@ -41,13 +41,23 @@ Use a current iPhone system (iOS 17 or newer). Older Safari cannot save the fini
 
 ### Android app file
 
-A debug APK is built by the **Android debug APK** action. It opens and creates `.nenc` videos. It is not the full studio. Trimming, looks, and the vault live in the website above.
+The Android app is the full studio: import, enhance, editing, stitching, export, the vault, and the v17 Jean / Rogue / Storm interface. The **Android release bundle** action builds the web studio (`scripts/build_web.mjs`), packs it into the app, and loads it offline. The app has no internet permission and nothing is uploaded.
+
+- Photos and videos come in through the Android photo picker. No storage permission is asked for.
+- Finished films go to **Gallery › Master FNK**, or to **Save as…** or the share sheet.
+- Long-press the app icon and tap **Open a locked file** to open or lock a `.nenc`. Files managers can also open a `.nenc` with Master FNK.
 
 1. Open this repository in Chrome on the phone. Sign in as the owner.
-2. Tap **Actions**, then **Android debug APK**.
-3. Open the latest green run. Download the **master-fnk-debug** artifact. It is a zip. Open the zip and tap the `.apk`.
+2. Tap **Actions**, then **Android release bundle**.
+3. Open the latest green run. Download the **master-fnk-release-apk** artifact. It is a zip. Open the zip and tap the `.apk`. (The `.aab` artifact is for the Play Console.) The APK only installs when the signing secrets are set; without them the action builds an unsigned bundle.
 4. Android will warn that the app is from outside the Play Store. Allow install from Chrome or Files, then tap the apk again.
-5. Open **Master FNK**. **Open a locked video** asks for the password and plays it. **Lock a video** uses the lighter phone password setup and can hand the `.nenc` to the share sheet.
+
+To build on a computer with Node 22, JDK 17+ and the Android SDK (platform 36):
+
+```sh
+export MFNK_KEYSTORE_PATH=/path/to/upload-keystore.jks MFNK_KEYSTORE_PASSWORD=... MFNK_KEY_ALIAS=upload MFNK_KEY_PASSWORD=...
+cd android && ./gradlew bundleRelease assembleRelease
+```
 
 The website’s **Share a locked copy** uses a password you choose at that moment. It is not the vault password. **Download an unprotected copy** is labeled as unprotected: anyone with that file can watch it.
 

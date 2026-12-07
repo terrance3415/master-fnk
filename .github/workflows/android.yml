@@ -1,4 +1,12 @@
-name: Android debug APK
+name: Android release bundle
+
+# Builds the full web studio (scripts/build_web.mjs -> dist-web), packages it into the
+# APK/AAB assets, and produces a release .aab plus a universal .apk.
+# Signed when these repository secrets exist, unsigned otherwise:
+#   MFNK_KEYSTORE_B64       base64 of upload-keystore.jks
+#   MFNK_KEYSTORE_PASSWORD  keystore password
+#   MFNK_KEY_ALIAS          key alias (upload)
+#   MFNK_KEY_PASSWORD       key password
 
 on:
   pull_request:
@@ -7,10 +15,13 @@ on:
   workflow_dispatch:
 
 jobs:
-  debug-apk:
+  release-bundle:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -22,12 +33,45 @@ jobs:
           elif [ -d /usr/local/lib/android/sdk ]; then
             echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
           fi
-      - name: Build debug APK
+      - name: Build web studio
+        run: |
+          npm ci
+          node scripts/build_web.mjs
+      - name: Decode upload keystore
+        env:
+          MFNK_KEYSTORE_B64: ${{ secrets.MFNK_KEYSTORE_B64 }}
+          MFNK_KEYSTORE_PASSWORD: ${{ secrets.MFNK_KEYSTORE_PASSWORD }}
+          MFNK_KEY_ALIAS: ${{ secrets.MFNK_KEY_ALIAS }}
+          MFNK_KEY_PASSWORD: ${{ secrets.MFNK_KEY_PASSWORD }}
+        run: |
+          if [ -n "$MFNK_KEYSTORE_B64" ] && [ -n "$MFNK_KEYSTORE_PASSWORD" ]; then
+            ks="$RUNNER_TEMP/upload-keystore.jks"
+            echo "$MFNK_KEYSTORE_B64" | base64 -d > "$ks"
+            {
+              echo "MFNK_KEYSTORE_PATH=$ks"
+              echo "MFNK_KEYSTORE_PASSWORD=$MFNK_KEYSTORE_PASSWORD"
+              echo "MFNK_KEY_ALIAS=${MFNK_KEY_ALIAS:-upload}"
+              echo "MFNK_KEY_PASSWORD=${MFNK_KEY_PASSWORD:-$MFNK_KEYSTORE_PASSWORD}"
+            } >> "$GITHUB_ENV"
+            echo "Release will be signed with the upload key."
+          else
+            echo "::notice::No signing secrets; building an unsigned release bundle."
+          fi
+      - name: Build release bundle and APK
         working-directory: android
-        run: chmod +x ./gradlew && ./gradlew assembleDebug --no-daemon --stacktrace
+        run: chmod +x ./gradlew && ./gradlew bundleRelease assembleRelease -PskipWebBuild --no-daemon --stacktrace
+      - name: Remove keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/upload-keystore.jks"
       - uses: actions/upload-artifact@v4
         with:
-          name: master-fnk-debug
-          path: android/app/build/outputs/apk/debug/*.apk
+          name: master-fnk-release-aab
+          path: android/app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@v4
+        with:
+          name: master-fnk-release-apk
+          path: android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 90
