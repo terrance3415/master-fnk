@@ -27,6 +27,7 @@ import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -42,6 +43,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var web: WebView
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private var pendingExport: Export? = null
+    private lateinit var gallery: GalleryStore
+
+    private val askGallery = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        val status = gallery.status()
+        web.evaluateJavascript("window.__fnkGallery && window.__fnkGallery(${JSONObject.quote(status)})", null)
+    }
 
     private val pickOneMedia = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         deliver(listOfNotNull(uri))
@@ -78,6 +85,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         sweepExports()
+        gallery = GalleryStore(this)
         web = WebView(this)
         web.setBackgroundColor(0xFF130D19.toInt())
         setContentView(web)
@@ -109,6 +117,11 @@ class MainActivity : AppCompatActivity() {
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 val scheme = request.url.scheme
                 if ((scheme == "http" || scheme == "https") && request.url.host != HOST) return blocked()
+                val path = request.url.path.orEmpty()
+                if (path.startsWith("/gallery/")) {
+                    val range = request.requestHeaders.entries.firstOrNull { it.key.equals("Range", ignoreCase = true) }?.value
+                    return gallery.serve(path, range)
+                }
                 return loader.shouldInterceptRequest(request.url)
             }
 
@@ -223,6 +236,38 @@ class MainActivity : AppCompatActivity() {
             open.remove(id)?.let { (export, stream) ->
                 stream.close()
                 export.file.delete()
+            }
+        }
+
+        /** "full", "partial" or "denied". */
+        @JavascriptInterface
+        fun galleryStatus(): String = gallery.status()
+
+        /** Shows the system video-access prompt; the answer arrives via window.__fnkGallery(status). */
+        @JavascriptInterface
+        fun galleryRequest() {
+            runOnUiThread { if (!isDestroyed) askGallery.launch(gallery.permissions()) }
+        }
+
+        /** JSON array of {id,name,duration,size,modified,taken,mime,width,height,bucket}. */
+        @JavascriptInterface
+        fun galleryList(): String = gallery.listJson()
+
+        /** Keeps the screen on during long renders, gallery scans and imports. */
+        @JavascriptInterface
+        fun keepAwake(on: Boolean) {
+            runOnUiThread {
+                if (on) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+
+        @JavascriptInterface
+        fun openAppSettings() {
+            runOnUiThread {
+                startActivity(
+                    Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
+                )
             }
         }
 

@@ -1,7 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- No permissions: the studio is bundled offline (no INTERNET), imports use the
-         system Photo Picker / document picker, exports use MediaStore, Save as, or share. -->
+    <!-- No INTERNET: the studio is bundled offline. Video read access lets Import show every
+         video on the phone and lets Group similar scan the gallery in place. Android 14+
+         users can grant only selected videos. Exports use MediaStore, Save as, or share. -->
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
     <application
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"

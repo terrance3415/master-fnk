@@ -11,6 +11,14 @@ import java.io.ByteArrayInputStream
  * local, and a cached shell would go stale across app updates.
  */
 class StudioAssets(context: Context) : WebViewAssetLoader.PathHandler {
+    companion object {
+        val ISOLATION = mapOf(
+            "Cross-Origin-Opener-Policy" to "same-origin",
+            "Cross-Origin-Embedder-Policy" to "require-corp",
+            "Cross-Origin-Resource-Policy" to "same-origin",
+        )
+    }
+
     private val assets = WebViewAssetLoader.AssetsPathHandler(context)
 
     override fun handle(path: String): WebResourceResponse? {
@@ -20,6 +28,9 @@ class StudioAssets(context: Context) : WebViewAssetLoader.PathHandler {
         val response = assets.handle("web/$file") ?: return notFound()
         if (response.data == null) return notFound()
         mime(file)?.let { response.mimeType = it }
+        // Cross-origin isolation unlocks SharedArrayBuffer, so the on-device models run on
+        // several CPU threads. Everything is same-origin, so nothing else is affected.
+        response.responseHeaders = (response.responseHeaders ?: emptyMap()) + ISOLATION
         return response
     }
 
