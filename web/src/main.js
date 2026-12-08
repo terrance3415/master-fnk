@@ -1,12 +1,12 @@
 import { encryptBlobChunked, decryptBlobChunked, decryptToSink, freeStorageBytes, spaceMessage } from "./blobs.mjs";
-import { detectChapters } from "./chapters.mjs";
+import { detectChapters, suggestTrim } from "./chapters.mjs";
 import { suggestCorrection } from "./color.mjs";
 import { detectBeats } from "./audio.mjs";
 import { encodeCanvasFilm } from "./encode.mjs";
-import { FPS, PRESETS, RESOLUTIONS, applyPreset, buildTimeline, insertClipAt, outputSize } from "./filmmath.mjs";
+import { FPS, PRESETS, RESOLUTIONS, applyPreset, buildTimeline, insertClipAt, moveClip, orderImported, outputSize } from "./filmmath.mjs";
 import { FLIGHT_MS, LAND_AT_MS, flightSrc } from "./flight.mjs";
 import { encryptBytes as nencEncrypt } from "./nenc.mjs";
-import { renderFilm, sampleCorner } from "./render.mjs";
+import { needsImportUpscale, renderFilm, sampleCorner, upscaleClip } from "./render.mjs";
 import { kvDel, kvGet, kvSet, wipeDb } from "./store.mjs";
 import { cuesFromScript, toSrt, toVtt } from "./subs.mjs";
 import { describeFrames } from "./tagger.mjs";
@@ -141,7 +141,7 @@ function field(id, label, type, extra = "") {
 
 const screens = {
   working() {
-    return `<h1>Master FNK</h1><p class="lede">${esc(state.working)}</p>`;
+    return `<h1>Master FNK</h1><p class="lede" data-progress-label>${esc(state.working)}</p>`;
   },
   blocked() {
     return `<h1>Master FNK</h1><p class="error">${esc(state.error || "This browser is blocking saved data. Leave private mode and open the app again.")}</p>`;
@@ -262,6 +262,7 @@ const screens = {
     const panel = {
       video: `<section class="card stack">
           <button type="button" class="btn" data-action="pick-video">Add a video</button>
+          <label class="check"><input type="checkbox" data-field="autoUpscale" ${draft.autoUpscale === false ? "" : "checked"}> Upscale clips under 720p when added (×4 Enhance)</label>
           ${videos.map((item) => clipCard(item.clip, item.index, draft)).join("") || `<p class="note">No videos yet. They play in order, with a fade between them.</p>`}
         </section>`,
       music: `<section class="card stack">
@@ -416,11 +417,24 @@ function clipCard(clip, index, draft) {
     <div class="row">
       <button type="button" class="btn" data-action="insert-clip" data-index="${index}">Insert</button>
       <button type="button" class="btn" data-action="find-scenes" data-index="${index}">Find scenes</button>
+      <button type="button" class="btn" data-action="suggest-trim" data-index="${index}">Suggest trim</button>
     </div>
+    ${clip.trimSuggestion ? `<div class="stack suggestion">
+      <p class="note">Suggested trim: dark start and end removed. Adjust, then accept.</p>
+      <div class="row">
+        <label>Suggested start<input data-clip="${index}" data-trim="suggestIn" type="number" min="0" step="0.1" value="${Number(clip.trimSuggestion.in).toFixed(1)}"></label>
+        <label>Suggested end<input data-clip="${index}" data-trim="suggestOut" type="number" min="0" step="0.1" value="${Number(clip.trimSuggestion.out).toFixed(1)}"></label>
+      </div>
+      <div class="row">
+        <button type="button" class="btn" data-action="accept-trim" data-index="${index}">Accept</button>
+        <button type="button" class="btn ghost" data-action="dismiss-trim" data-index="${index}">Dismiss</button>
+      </div>
+    </div>` : ""}
     ${chapters ? `<div class="chips">${chapters}</div>` : ""}
     ${tags ? `<div class="chips">${tags}</div>` : `<p class="note">Tags appear after the clip is read.</p>`}`;
-  return `<div class="clip stack">
+  return `<div class="clip stack" data-clip-index="${index}">
     <div class="row">
+      <span class="drag-handle" draggable="true" data-drag="${index}" role="button" aria-label="Drag to reorder" title="Drag to reorder">⠿</span>
       <div><b>${esc(clip.name || (clip.kind === "image" ? "Photo" : "Video"))}</b><div class="note">${clip.kind === "image" ? "Photo" : `${Number(clip.duration).toFixed(1)}s`} · ${clip.width}×${clip.height}</div></div>
       <div>
         <button type="button" data-action="move-clip" data-dir="-1" data-index="${index}" aria-label="Move earlier">↑</button>
@@ -981,6 +995,42 @@ const actions = {
     await saveDraft();
     paint();
   },
+  async "suggest-trim"(button) {
+    const clip = state.draft.clips[Number(button.dataset.index)];
+    if (!clip || clip.kind !== "video") return;
+    const found = await sampleTrim(blobFor(clip), clip);
+    if (!found) {
+      state.error = "No clear trim to suggest for this clip.";
+    } else {
+      state.error = "";
+      clip.trimSuggestion = found;
+    }
+    await saveDraft();
+    paint();
+  },
+  async "accept-trim"(button) {
+    const clip = state.draft.clips[Number(button.dataset.index)];
+    const pick = clip?.trimSuggestion;
+    if (!pick) return;
+    if (!(pick.out > pick.in)) {
+      state.error = "The suggested end must come after the start.";
+      paint();
+      return;
+    }
+    clip.trimIn = pick.in;
+    clip.trimOut = pick.out;
+    delete clip.trimSuggestion;
+    state.error = "";
+    await saveDraft();
+    paint();
+  },
+  async "dismiss-trim"(button) {
+    const clip = state.draft.clips[Number(button.dataset.index)];
+    if (!clip) return;
+    delete clip.trimSuggestion;
+    await saveDraft();
+    paint();
+  },
   async "rename-chapter"(button) {
     const clip = state.draft.clips[Number(button.dataset.index)];
     const chapter = clip?.chapters?.[Number(button.dataset.chapter)];
@@ -1305,13 +1355,50 @@ app.addEventListener("play", (event) => {
   before.play().catch(() => {});
 }, true);
 
+let dragIndex = null;
+app.addEventListener("dragstart", (event) => {
+  const handle = event.target?.closest?.("[data-drag]");
+  if (!handle) return;
+  dragIndex = Number(handle.dataset.drag);
+  event.dataTransfer.effectAllowed = "move";
+  event.dataTransfer.setData("text/plain", String(dragIndex));
+  const card = handle.closest(".clip");
+  if (card) event.dataTransfer.setDragImage(card, 16, 16);
+});
+app.addEventListener("dragover", (event) => {
+  if (dragIndex !== null && event.target?.closest?.(".clip[data-clip-index]")) event.preventDefault();
+});
+app.addEventListener("drop", async (event) => {
+  const card = event.target?.closest?.(".clip[data-clip-index]");
+  if (dragIndex === null || !card || !state.draft) return;
+  event.preventDefault();
+  const from = dragIndex;
+  dragIndex = null;
+  state.draft.clips = moveClip(state.draft.clips, from, Number(card.dataset.clipIndex));
+  await saveDraft();
+  paint();
+});
+app.addEventListener("dragend", () => {
+  dragIndex = null;
+});
+
 app.addEventListener("change", async (event) => {
+  if (event.target?.dataset?.field === "autoUpscale" && state.draft) {
+    state.draft.autoUpscale = event.target.checked;
+    await saveDraft();
+  }
   if (event.target?.dataset?.person) {
     await persist();
   }
   if (event.target?.dataset?.trim && state.draft) {
     const name = event.target.dataset.trim;
-    if (name !== "insertIndex" && name !== "insertAt") {
+    if (name === "suggestIn" || name === "suggestOut") {
+      const clip = state.draft.clips[Number(event.target.dataset.clip)];
+      if (clip?.trimSuggestion) {
+        clip.trimSuggestion[name === "suggestIn" ? "in" : "out"] = Number(event.target.value) || 0;
+        await saveDraft();
+      }
+    } else if (name !== "insertIndex" && name !== "insertAt") {
       const clip = state.draft.clips[Number(event.target.dataset.clip)];
       if (clip) {
         clip[name] = event.target.value === "" ? null : Number(event.target.value);
@@ -1328,7 +1415,8 @@ app.addEventListener("change", async (event) => {
     state.working = "Saving the clip on this phone…";
     paint();
     try {
-      for (const file of event.target.files || []) {
+      const dropped = orderImported(Array.from(event.target.files || []));
+      for (const file of dropped) {
         if (state.draft.clips.length >= 8) {
           state.error = "Eight clips is the limit.";
           break;
@@ -1349,6 +1437,7 @@ app.addEventListener("change", async (event) => {
           height: meta.height,
           type: file.type,
           fileId,
+          lastModified: file.lastModified || 0,
           trimIn: 0,
           trimOut: meta.duration,
           tags: [],
@@ -1361,6 +1450,7 @@ app.addEventListener("change", async (event) => {
             clip.tags = [];
           }
         }
+        if (state.draft.autoUpscale !== false && needsImportUpscale(clip)) await upscaleOnImport(clip, file);
         state.draft.clips.push(clip);
       }
       await saveDraft();
@@ -1392,6 +1482,36 @@ app.addEventListener("change", async (event) => {
     }
   }
 });
+
+// Rebuilds a small clip with the x4 enhancer right after it is added. Any
+// failure keeps the original, which Enhance can still handle at export time.
+async function upscaleOnImport(clip, file) {
+  state.working = `Upscaling ${clip.name || "clip"}…`;
+  paint();
+  try {
+    const result = await upscaleClip({ ...clip, blob: file }, {
+      onProgress(progress) {
+        const label = document.querySelector("[data-progress-label]");
+        if (label) label.textContent = `Upscaling ${clip.name || "clip"} · frame ${progress.frame} of ${progress.total}`;
+      },
+    });
+    if (!result?.blob) return;
+    const upscaledId = await rememberFile(result.blob);
+    state.blobs.delete(clip.fileId);
+    await deleteStored(clip.fileId);
+    Object.assign(clip, {
+      fileId: upscaledId,
+      width: result.width,
+      height: result.height,
+      type: result.type,
+      trimOut: clip.kind === "video" ? result.duration : clip.trimOut,
+      duration: clip.kind === "video" ? result.duration : clip.duration,
+      upscaled: true,
+    });
+  } catch {
+    state.error = "Could not upscale that clip. It was added as it is.";
+  }
+}
 
 function inspectFile(file, kind) {
   const url = URL.createObjectURL(file);
@@ -1591,6 +1711,26 @@ async function sampleChapters(file, clip) {
     return detectChapters(diffs, times, 0.2);
   });
   return result || [{ time: Number(clip.trimIn || 0), title: "Scene 1" }];
+}
+
+async function sampleTrim(file, clip) {
+  const duration = Number(clip.duration) || 0;
+  const result = await withVideo(file, async (video) => {
+    const count = 16;
+    const samples = [];
+    for (let i = 0; i < count; i++) {
+      const time = Math.min(duration - 0.05, (duration * i) / (count - 1));
+      await seekVideo(video, Math.max(0, time));
+      const frame = frameFromVideo(video, 48, 27);
+      let sum = 0;
+      for (let p = 0; p < frame.rgba.length; p += 4) {
+        sum += 0.2126 * frame.rgba[p] + 0.7152 * frame.rgba[p + 1] + 0.0722 * frame.rgba[p + 2];
+      }
+      samples.push({ time: (duration * i) / (count - 1), luma: sum / (frame.rgba.length / 4) / 255 });
+    }
+    return suggestTrim(samples, duration);
+  });
+  return result || null;
 }
 
 async function decodeMusicPeaks(file) {

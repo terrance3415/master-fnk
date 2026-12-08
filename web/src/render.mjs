@@ -5,7 +5,7 @@
  * scaled up, with titles drawn at the full size.
  */
 import { encodeCanvasFilm } from "./encode.mjs";
-import { FPS, GRADES, layersAt, letterboxRect, outputSize, workSize } from "./filmmath.mjs";
+import { FPS, GRADES, even, layersAt, letterboxRect, outputSize, workSize } from "./filmmath.mjs";
 import { mixFilmAudio } from "./audio.mjs";
 import { applyGradeAndCorrection } from "./color.mjs";
 import { interpolateRgba } from "./interp.mjs";
@@ -410,6 +410,89 @@ async function ensureEnhancer(project, media, tools) {
     const modelUrl = new URL("models/realesr-general-x4v3.onnx", document.baseURI).href;
     tools.enhancer = await openEnhancer(ort, modelUrl);
     tools.backend = tools.enhancer.backend;
+  }
+}
+
+/** Long side of a clip rebuilt on import, matching the 720p export. */
+const IMPORT_LONG = 1280;
+/** Longest video rebuilt on import; matches the Enhance cap in LIMITS. */
+export const IMPORT_MAX_SECONDS = 8;
+
+export function needsImportUpscale(clip) {
+  const long = Math.max(Number(clip.width) || 0, Number(clip.height) || 0);
+  if (!long || long >= IMPORT_LONG) return false;
+  return clip.kind === "image" || (clip.kind === "video" && Number(clip.duration) <= IMPORT_MAX_SECONDS);
+}
+
+/**
+ * Run the x4 enhancer once on a freshly added clip and return a rebuilt
+ * file at up to 1280 on the long side. Resolves null if it cannot run here.
+ * clip must carry its source blob.
+ */
+export async function upscaleClip(clip, options = {}) {
+  if (!needsImportUpscale(clip) || !globalThis.ort) return null;
+  const media = await loadMedia(clip);
+  media.width = media.video ? media.video.videoWidth : media.image.naturalWidth;
+  media.height = media.video ? media.video.videoHeight : media.image.naturalHeight;
+  const tools = {
+    enhancer: null,
+    ort: globalThis.ort,
+    cache: new Map(),
+    small: document.createElement("canvas"),
+    enhancedFrames: 0,
+    enhanceMs: 0,
+    onTile: options.onTile,
+  };
+  try {
+    await ensureEnhancer({ enhance: true }, [media], tools);
+    const ratio = IMPORT_LONG / Math.max(media.width, media.height);
+    const width = even(Math.round(media.width * ratio));
+    const height = even(Math.round(media.height * ratio));
+    const output = document.createElement("canvas");
+    output.width = width;
+    output.height = height;
+    const ctx = output.getContext("2d");
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    const still = { denoise: 0 };
+    if (media.kind === "image") {
+      ctx.drawImage(await enhanceSource(media, 0, still, tools), 0, 0, width, height);
+      const blob = await new Promise((resolve) => output.toBlob(resolve, "image/jpeg", 0.95));
+      return blob ? { blob, width, height, duration: 0, type: "image/jpeg" } : null;
+    }
+    const frameCount = Math.max(1, Math.round(Math.min(media.duration, IMPORT_MAX_SECONDS) * FPS));
+    let audioBuffer = null;
+    const pcm = clip.blob.size <= 48 * 1024 * 1024 ? await decodePcm(clip.blob) : null;
+    if (pcm && typeof AudioBuffer !== "undefined") {
+      try {
+        audioBuffer = new AudioBuffer({ length: pcm.channels[0].length, numberOfChannels: pcm.channels.length, sampleRate: pcm.sampleRate });
+        pcm.channels.forEach((data, channel) => audioBuffer.copyToChannel(data, channel));
+      } catch {
+        audioBuffer = null;
+      }
+    }
+    const encoded = await encodeCanvasFilm({
+      canvas: output,
+      fps: FPS,
+      bitrate: outputSize("720", width >= height ? "16:9" : "9:16").bitrate,
+      frameCount,
+      audioBuffer,
+      signal: options.signal,
+      draw: async (index) => {
+        if (options.onProgress) options.onProgress({ frame: index + 1, total: frameCount });
+        ctx.drawImage(await enhanceSource(media, Math.min(media.duration - 0.05, index / FPS), still, tools), 0, 0, width, height);
+      },
+    });
+    return { blob: encoded.blob, width, height, duration: frameCount / FPS, type: "video/mp4" };
+  } finally {
+    if (tools.enhancer?.session?.release) {
+      try {
+        await tools.enhancer.session.release();
+      } catch {
+        /* closing */
+      }
+    }
+    releaseMedia([media]);
   }
 }
 

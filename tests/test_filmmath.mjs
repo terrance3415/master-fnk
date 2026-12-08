@@ -77,3 +77,23 @@ test("looks and a multi-clip timeline with slow motion and trimming", () => {
   assert.ok(Math.abs(kept.duration - 4) < 0.05);
   assert.ok(!String(kept.message).includes("opening"));
 });
+
+test("dropped clips order by modified time, then by filename", async () => {
+  const { orderImported, moveClip } = await import("../web/src/filmmath.mjs");
+  const timed = orderImported([
+    { name: "b.mp4", lastModified: 300 },
+    { name: "a.mp4", lastModified: 500 },
+    { name: "c.mp4", lastModified: 100 },
+  ]);
+  assert.deepEqual(timed.map((f) => f.name), ["c.mp4", "b.mp4", "a.mp4"]);
+  const named = orderImported([{ name: "clip10.mp4" }, { name: "clip2.mp4" }]);
+  assert.deepEqual(named.map((f) => f.name), ["clip2.mp4", "clip10.mp4"]);
+  assert.deepEqual(moveClip([1, 2, 3], 0, 2), [2, 3, 1]);
+});
+
+test("suggestTrim drops dark lead-in and tail", async () => {
+  const { suggestTrim } = await import("../web/src/chapters.mjs");
+  const samples = [0, 1, 2, 3, 4, 5].map((time) => ({ time, luma: time === 0 || time === 5 ? 0.01 : 0.4 }));
+  assert.deepEqual(suggestTrim(samples, 6), { in: 1, out: 5 });
+  assert.equal(suggestTrim(samples.map((s) => ({ ...s, luma: 0.4 })), 6), null);
+});

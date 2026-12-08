@@ -208,6 +208,26 @@ export function sourceRanges(clip) {
   return parts;
 }
 
+/** Move one clip to a new position; returns a new array. */
+export function moveClip(clips, from, to) {
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from === to) return clips;
+  if (from < 0 || to < 0 || from >= clips.length || to >= clips.length) return clips;
+  const next = clips.slice();
+  const [item] = next.splice(from, 1);
+  next.splice(to, 0, item);
+  return next;
+}
+
+/**
+ * Default order for a batch of dropped files: by modified time when every
+ * file has one, otherwise by filename with numbers compared as numbers.
+ */
+export function orderImported(items) {
+  const byName = (a, b) => String(a.name || "").localeCompare(String(b.name || ""), undefined, { numeric: true, sensitivity: "base" });
+  const timed = items.length > 1 && items.every((item) => Number(item.lastModified) > 0);
+  return items.slice().sort((a, b) => (timed && a.lastModified !== b.lastModified ? a.lastModified - b.lastModified : byName(a, b)));
+}
+
 export function insertClipAt(clips, hostIndex, incomingIndex, atSourceTime) {
   const copy = clips.map((clip) => ({ ...clip }));
   if (hostIndex === incomingIndex) return copy;

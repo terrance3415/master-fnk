@@ -188,3 +188,4 @@ textarea { min-height: 72px; border-radius: 12px; border: 1px solid var(--line);
 .check { flex-direction: row; align-items: center; gap: 10px; color: var(--ink); min-height: 44px; }
 .hidden { display: none; }
 .install { border-color: rgba(200, 79, 122, 0.4); }
+.drag-handle { cursor: grab; touch-action: none; padding: 0 8px; color: var(--muted); user-select: none; }
