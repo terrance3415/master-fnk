@@ -7,13 +7,18 @@ import {
   PRODUCTION_SCRYPT,
   RECOVERY_LOCKOUT_SECONDS,
   createVault,
+  createFilmKey,
   decryptBytes,
   encryptBytes,
   generatePhrase,
   lockoutDelay,
+  limitedKeyForFullSession,
+  openFilmKey,
   parsePhrase,
   phraseQuizIndexes,
   recover,
+  setLimitedCode,
+  shareFilmKey,
   unlock,
 } from "../web/src/vault.mjs";
 
@@ -143,4 +148,60 @@ test("a second password opens a different library and a wrong password still loc
   assert.equal(again.slotId, real.slotId);
   const stillOther = await unlock(recovered.record, "ordinary-films", 0);
   assert.equal(stillOther.slotId, other.slotId);
+});
+
+test("limited code opens only explicitly shared film keys and survives recovery", async () => {
+  const phrase = generatePhrase();
+  const created = await createVault("full-password", phrase, FAST, "decoy-password");
+  let { record } = await setLimitedCode(created.record, "full-password", "limited-password", 0);
+  const limited = await unlock(record, "limited-password", 0);
+  assert.equal(limited.limited, true);
+  assert.equal(limited.slotId, created.slotId);
+  assert.equal(limited.vaultKey, undefined);
+  const full = await unlock(record, "full-password", 0);
+  const shared = await createFilmKey(full.vaultKey);
+  const hidden = await createFilmKey(full.vaultKey);
+  let sharedWrap = await shareFilmKey(shared.key, await limitedKeyForFullSession(record, full.slotId, full.vaultKey));
+  const sharedBlob = await encryptBytes(shared.key, new TextEncoder().encode("shared"));
+  const hiddenBlob = await encryptBytes(hidden.key, new TextEncoder().encode("hidden"));
+  const limitedFilmKey = await openFilmKey(limited.limitedKey, sharedWrap);
+  assert.equal(new TextDecoder().decode(await decryptBytes(limitedFilmKey, sharedBlob)), "shared");
+  await assert.rejects(() => openFilmKey(limited.limitedKey, hidden.fullWrap), (err) => err.code === "decrypt");
+  await assert.rejects(() => decryptBytes(limited.limitedKey, hiddenBlob), (err) => err.code === "decrypt");
+  await assert.rejects(() => decryptBytes(limitedFilmKey, hiddenBlob), (err) => err.code === "decrypt");
+  assert.deepEqual(await openFilmKey(full.vaultKey, hidden.fullWrap), hidden.key);
+
+  await assert.rejects(() => setLimitedCode(record, "full-password", "new-limited-code", 0), (err) => err.code === "error");
+  const updated = await setLimitedCode(record, "full-password", "new-limited-code", 0, [sharedWrap]);
+  record = updated.record;
+  sharedWrap = updated.sharedWraps[0];
+  const changed = await unlock(record, "new-limited-code", 0);
+  assert.deepEqual(await openFilmKey(changed.limitedKey, sharedWrap), shared.key);
+  await assert.rejects(() => openFilmKey(limited.limitedKey, sharedWrap), (err) => err.code === "decrypt");
+  await assert.rejects(() => unlock(record, "limited-password", 0), (err) => err.code === "auth");
+  const recovered = await recover(record, phrase.join(" "), "new-full-password", 0);
+  const afterRecovery = await setLimitedCode(recovered.record, "new-full-password", "another-limited-code", 0, [sharedWrap]);
+  record = afterRecovery.record;
+  sharedWrap = afterRecovery.sharedWraps[0];
+  const again = await unlock(record, "another-limited-code", 0);
+  assert.deepEqual(await openFilmKey(again.limitedKey, sharedWrap), shared.key);
+  assert.equal((await unlock(record, "decoy-password", 0)).slotId !== created.slotId, true);
+});
+
+test("limited credentials cannot collide with full or decoy passwords", async () => {
+  const phrase = generatePhrase();
+  const created = await createVault("full-password", phrase, FAST, "decoy-password");
+  await assert.rejects(() => setLimitedCode(created.record, "full-password", "decoy-password", 0), (err) => err.code === "weak");
+  const { record } = await setLimitedCode(created.record, "full-password", "limited-password", 0);
+  await assert.rejects(() => setLimitedCode(record, "limited-password", "new-limited-code", 0), (err) => err.code === "auth");
+  await assert.rejects(() => recover(record, phrase.join(" "), "limited-password", 0), (err) => err.code === "auth" && err.record.recoveryFailures === 1);
+  let locked;
+  try {
+    await recover(record, phrase.join(" "), "decoy-password", 0);
+  } catch (err) {
+    assert.equal(err.code, "auth");
+    locked = err.record;
+  }
+  await assert.rejects(() => recover(locked, phrase.join(" "), "new-full-password", 1), (err) => err.code === "locked");
+  await assert.rejects(() => unlock(record, "wrong-password", 0), (err) => err.code === "auth" && err.record.passwordFailures === 1);
 });
