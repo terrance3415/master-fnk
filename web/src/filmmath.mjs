@@ -29,11 +29,15 @@ export const RESOLUTIONS = {
   },
 };
 
-/** Seconds of finished film a phone render will accept. Plain caps are longer; Enhance stays short. */
+/**
+ * Seconds of finished film a phone render will accept. The encoder streams to
+ * disk-backed pieces, so plain caps are about time, not memory. Enhance stays
+ * short because the model costs seconds per frame.
+ */
 export const LIMITS = {
-  "720": { plain: 180, enhance: 8 },
-  "1080": { plain: 90, enhance: 8 },
-  "2160": { plain: 40, enhance: 4 },
+  "720": { plain: 4 * 3600, enhance: 8 },
+  "1080": { plain: 2 * 3600, enhance: 8 },
+  "2160": { plain: 3600, enhance: 4 },
 };
 
 export const ASPECTS = {

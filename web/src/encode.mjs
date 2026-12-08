@@ -1,5 +1,5 @@
 /** Mux canvas frames and optional music into an MP4. H.264, not AV1. */
-import { Muxer, ArrayBufferTarget } from "mp4-muxer";
+import { Muxer, StreamTarget } from "mp4-muxer";
 
 function videoCodecs(width, height) {
   const codecs = [];
@@ -109,7 +109,19 @@ export async function encodeCanvasFilm({ canvas, fps, bitrate, frameCount, audio
       }
     }
   }
-  const target = new ArrayBufferTarget();
+  // Fragmented output is written strictly in order. Each piece becomes its own
+  // Blob so the finished file is never held as one buffer in memory.
+  const parts = [];
+  let written = 0;
+  const target = new StreamTarget({
+    chunked: true,
+    chunkSize: 4 * 1024 * 1024,
+    onData: (data, position) => {
+      if (position !== written) throw new Error("The video writer lost its place.");
+      parts.push(new Blob([data.slice()]));
+      written += data.byteLength;
+    },
+  });
   const muxer = new Muxer({
     target,
     video: { codec: "avc", width, height, frameRate: fps },
@@ -121,7 +133,7 @@ export async function encodeCanvasFilm({ canvas, fps, bitrate, frameCount, audio
             sampleRate: audioChoice.config.sampleRate,
           }
         : undefined,
-    fastStart: "in-memory",
+    fastStart: "fragmented",
     firstTimestampBehavior: "offset",
   });
   let videoError = null;
@@ -178,6 +190,6 @@ export async function encodeCanvasFilm({ canvas, fps, bitrate, frameCount, audio
     audioEncoder.close();
   }
   muxer.finalize();
-  const blob = new Blob([target.buffer], { type: "video/mp4" });
+  const blob = new Blob(parts, { type: "video/mp4" });
   return { blob, audio: audioNote, width, height, frames: frameCount };
 }

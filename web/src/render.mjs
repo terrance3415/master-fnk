@@ -13,6 +13,7 @@ import { denoiseRGBA, estimateShift, grayscale, isSceneCut, sharpenRGBA } from "
 import { cueAt } from "./subs.mjs";
 import { neuralInputSize, openEnhancer, upscaleRgb } from "./upscale.mjs";
 
+const AUDIO_MAX_SECONDS = 600;
 const NEURAL_LONG = 320;
 const NEURAL_TILE = 192;
 const NEURAL_OVERLAP = 16;
@@ -557,7 +558,10 @@ export async function renderFilm(project, timeline, options = {}) {
     if (!musicPcm) notes.push("The music file could not be read. The film has no song.");
   }
   const wantsAudio = musicPcm || clipAudio.some(Boolean);
-  if (wantsAudio && typeof AudioBuffer !== "undefined") {
+  // The mixer holds the whole film's sound in memory, so very long films go without it.
+  const audioTooLong = frameCount / FPS > AUDIO_MAX_SECONDS;
+  if (wantsAudio && audioTooLong) notes.push("This film is too long to mix sound on a phone. It was saved without sound.");
+  if (wantsAudio && !audioTooLong && typeof AudioBuffer !== "undefined") {
     try {
       const mixed = mixFilmAudio({
         duration: frameCount / FPS,

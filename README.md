@@ -91,7 +91,7 @@ Every saved film is one of these:
 
 Clips smaller than 720p are scaled up so the file is still at least 720p. Enhance rebuilds detail only for clips under 720p on the long side, up to about 720p of real model detail, using the compact Real-ESRGAN network. 1080p and 4K do not invent extra detail beyond that.
 
-The phone will shorten a project that is too long, and it tells you. The caps are 60 seconds at 720p, 40 seconds at 1080p, and 20 seconds at 4K. With Enhance on, the cap is 8 seconds, or 4 seconds at 4K.
+The phone will shorten a project that is too long, and it tells you. The caps are 4 hours at 720p, 2 hours at 1080p, and 1 hour at 4K. The film is written out in pieces as it is built, so length is not limited by memory. Films over 10 minutes are saved without sound. With Enhance on, the cap is 8 seconds, or 4 seconds at 4K.
 
 These times were measured in Chrome on a Linux machine with no NVIDIA GPU, not on a phone. Your phone will differ. WebGPU was not used here. The neural step used the CPU (WASM).
 
