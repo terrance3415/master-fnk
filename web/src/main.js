@@ -264,6 +264,8 @@ const screens = {
           <button type="button" class="btn" data-action="pick-video">Add a video</button>
           <label class="check"><input type="checkbox" data-field="autoUpscale" ${draft.autoUpscale === false ? "" : "checked"}> Upscale clips under 720p when added (×4 Enhance)</label>
           ${videos.map((item) => clipCard(item.clip, item.index, draft)).join("") || `<p class="note">No videos yet. They play in order, with a fade between them.</p>`}
+          ${videos.length ? `<p class="note plan">${plan.error ? esc(plan.error) : `${plan.duration.toFixed(1)}s · ${plan.frameCount} frames`}</p>
+          <button type="button" class="btn primary" data-action="create-film" ${plan.error || !draft.clips.length ? "disabled" : ""}>Create video</button>` : ""}
         </section>`,
       music: `<section class="card stack">
           <button type="button" class="btn" data-action="pick-music">${draft.music ? "Change music" : "Add music"}</button>
@@ -398,6 +400,31 @@ const screens = {
   },
 };
 
+const previewUrls = new Map();
+
+function previewUrl(clip) {
+  if (!previewUrls.has(clip.fileId)) {
+    const blob = state.blobs.get(clip.fileId);
+    if (!blob) return "";
+    previewUrls.set(clip.fileId, URL.createObjectURL(blob));
+  }
+  return previewUrls.get(clip.fileId);
+}
+
+function releasePreview(fileId) {
+  const url = previewUrls.get(fileId);
+  if (url) URL.revokeObjectURL(url);
+  previewUrls.delete(fileId);
+}
+
+function clipPreview(clip) {
+  const url = previewUrl(clip);
+  if (!url) return "";
+  if (clip.kind === "image") return `<img class="clip-preview" src="${url}" alt="${esc(clip.name || "Photo")}">`;
+  const start = Number(clip.trimIn || 0);
+  return `<video class="clip-preview" src="${url}#t=${start > 0 ? start : 0.001}" controls playsinline muted preload="metadata"></video>`;
+}
+
 function clipCard(clip, index, draft) {
   const tags = (clip.tags || []).map((tag) => `<button type="button" class="chip" data-action="drop-tag" data-index="${index}" data-tag="${esc(tag.label)}">${esc(tag.label)}${tag.confidence === "low" ? "?" : ""}</button>`).join(" ");
   const chapters = (clip.chapters || []).map((chapter, chapterIndex) => `<button type="button" class="chip" data-action="rename-chapter" data-index="${index}" data-chapter="${chapterIndex}">${esc(chapter.title)} ${Number(chapter.time).toFixed(1)}s</button>`).join(" ");
@@ -433,6 +460,7 @@ function clipCard(clip, index, draft) {
     ${chapters ? `<div class="chips">${chapters}</div>` : ""}
     ${tags ? `<div class="chips">${tags}</div>` : `<p class="note">Tags appear after the clip is read.</p>`}`;
   return `<div class="clip stack" data-clip-index="${index}">
+    ${clipPreview(clip)}
     <div class="row">
       <span class="drag-handle" draggable="true" data-drag="${index}" role="button" aria-label="Drag to reorder" title="Drag to reorder">⠿</span>
       <div><b>${esc(clip.name || (clip.kind === "image" ? "Photo" : "Video"))}</b><div class="note">${clip.kind === "image" ? "Photo" : `${Number(clip.duration).toFixed(1)}s`} · ${clip.width}×${clip.height}</div></div>
@@ -806,6 +834,7 @@ const actions = {
   async "remove-clip"(button) {
     const [clip] = state.draft.clips.splice(Number(button.dataset.index), 1);
     if (clip && !state.draft.clips.some((item) => item.fileId === clip.fileId)) {
+      releasePreview(clip.fileId);
       state.blobs.delete(clip.fileId);
       await deleteStored(clip.fileId);
     }
@@ -1497,6 +1526,7 @@ async function upscaleOnImport(clip, file) {
     });
     if (!result?.blob) return;
     const upscaledId = await rememberFile(result.blob);
+    releasePreview(clip.fileId);
     state.blobs.delete(clip.fileId);
     await deleteStored(clip.fileId);
     Object.assign(clip, {
